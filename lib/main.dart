@@ -373,7 +373,8 @@ class _HomePageState extends State<HomePage> {
   final _remoteIdController = TextEditingController();
   final _remotePasswordController = TextEditingController();
   final _signalingController =
-      TextEditingController(text: 'ws://127.0.0.1:8080');
+      TextEditingController(text: 'ws://192.168.31.122:8080');
+  String? _onlineError;
 
   bool get _isIOS => !kIsWeb && Platform.isIOS;
 
@@ -385,7 +386,15 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _bootstrap() async {
     final identity = await DeviceIdentity.load();
+    if (!mounted) return;
     setState(() => _identity = identity);
+    // 启动即注册上线等待被连，不用先手动点连接。
+    try {
+      await _ensureSession();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _onlineError = '信令连接失败：$e');
+    }
   }
 
   Future<PeerSession> _ensureSession() async {
@@ -395,7 +404,14 @@ class _HomePageState extends State<HomePage> {
       signaling: WebSocketSignaling(_signalingController.text.trim()),
     );
     await session.init();
-    setState(() => _session = session);
+    if (mounted) {
+      setState(() {
+        _session = session;
+        _onlineError = null;
+      });
+    } else {
+      _session = session;
+    }
     return session;
   }
 
@@ -647,7 +663,7 @@ class _HomePageState extends State<HomePage> {
                                 controller: _signalingController,
                                 label: '信令服务器（高级）',
                                 helper:
-                                    '局域网填运行信令服务的电脑 IP，如 ws://192.168.1.10:8080',
+                                    '默认已填台式机信令地址 ws://192.168.31.122:8080',
                                 icon: Icons.hub_outlined,
                               ),
                               const SizedBox(height: 20),
@@ -670,7 +686,9 @@ class _HomePageState extends State<HomePage> {
                             builder: (_, __) => _StatusPill(
                               text: '状态：${_session!.statusText}',
                             ),
-                          ),
+                          )
+                        else if (_onlineError != null)
+                          _StatusPill(text: _onlineError!),
                         const SizedBox(height: 18),
                         _GlassCard(
                           radius: 22,
