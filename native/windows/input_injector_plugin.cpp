@@ -1,0 +1,438 @@
+#include "input_injector_plugin.h"
+
+// NOMINMAX is defined by the runner CMakeLists, but guard anyway so that
+// std::min/std::max below are never replaced by the Windows macros.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <flutter/encodable_value.h>
+#include <flutter/method_channel.h>
+#include <flutter/method_result.h>
+#include <flutter/standard_method_codec.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using flutter::EncodableMap;
+using flutter::EncodableValue;
+
+// ---------------------------------------------------------------------------
+// EncodableMap accessors. Dart numbers may arrive as int32/int64/double
+// depending on the value, so accept all three.
+// ---------------------------------------------------------------------------
+
+const EncodableValue* Find(const EncodableMap& map, const char* key) {
+  auto it = map.find(EncodableValue(std::string(key)));
+  if (it == map.end()) {
+    return nullptr;
+  }
+  return &it->second;
+}
+
+bool GetString(const EncodableMap& map, const char* key, std::string* out) {
+  const EncodableValue* value = Find(map, key);
+  if (value == nullptr) {
+    return false;
+  }
+  const std::string* str = std::get_if<std::string>(value);
+  if (str == nullptr) {
+    return false;
+  }
+  *out = *str;
+  return true;
+}
+
+bool GetDouble(const EncodableMap& map, const char* key, double* out) {
+  const EncodableValue* value = Find(map, key);
+  if (value == nullptr) {
+    return false;
+  }
+  if (const double* d = std::get_if<double>(value)) {
+    *out = *d;
+    return true;
+  }
+  if (const int32_t* i = std::get_if<int32_t>(value)) {
+    *out = static_cast<double>(*i);
+    return true;
+  }
+  if (const int64_t* i = std::get_if<int64_t>(value)) {
+    *out = static_cast<double>(*i);
+    return true;
+  }
+  return false;
+}
+
+std::string ToLower(std::string s) {
+  std::transform(s.begin(), s.end(), s.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return s;
+}
+
+// ---------------------------------------------------------------------------
+// SendInput helpers
+// ---------------------------------------------------------------------------
+
+bool SendInputs(std::vector<INPUT>* inputs) {
+  if (inputs->empty()) {
+    return false;
+  }
+  UINT sent = ::SendInput(static_cast<UINT>(inputs->size()), inputs->data(),
+                          static_cast<int>(sizeof(INPUT)));
+  return sent == inputs->size();
+}
+
+INPUT MouseInput(DWORD flags, LONG dx, LONG dy, DWORD mouse_data) {
+  INPUT input{};
+  input.type = INPUT_MOUSE;
+  input.mi.dx = dx;
+  input.mi.dy = dy;
+  input.mi.mouseData = mouse_data;
+  input.mi.dwFlags = flags;
+  input.mi.time = 0;
+  input.mi.dwExtraInfo = 0;
+  return input;
+}
+
+// Absolute move in 0..1 normalized coordinates. Without
+// MOUSEEVENTF_VIRTUALDESK this maps onto the primary monitor, which is
+// what getDisplayMedia shares by default.
+INPUT AbsoluteMove(double x, double y) {
+  double cx = std::min(1.0, std::max(0.0, x));
+  double cy = std::min(1.0, std::max(0.0, y));
+  LONG dx = static_cast<LONG>(std::lround(cx * 65535.0));
+  LONG dy = static_cast<LONG>(std::lround(cy * 65535.0));
+  return MouseInput(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, dx, dy, 0);
+}
+
+bool ButtonFlags(const EncodableMap& event, DWORD* down_flag, DWORD* up_flag) {
+  std::string button = "left";
+  double button_index = -1;
+  if (!GetString(event, "button", &button) &&
+      GetDouble(event, "button", &button_index)) {
+    if (button_index == 1) {
+      button = "middle";
+    } else if (button_index == 2) {
+      button = "right";
+    } else {
+      button = "left";
+    }
+  }
+  button = ToLower(button);
+  if (button == "left" || button == "primary") {
+    *down_flag = MOUSEEVENTF_LEFTDOWN;
+    *up_flag = MOUSEEVENTF_LEFTUP;
+  } else if (button == "right" || button == "secondary") {
+    *down_flag = MOUSEEVENTF_RIGHTDOWN;
+    *up_flag = MOUSEEVENTF_RIGHTUP;
+  } else if (button == "middle") {
+    *down_flag = MOUSEEVENTF_MIDDLEDOWN;
+    *up_flag = MOUSEEVENTF_MIDDLEUP;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool InjectMouse(const EncodableMap& event, const std::string& type) {
+  double x = 0;
+  double y = 0;
+  bool has_pos = GetDouble(event, "x", &x) && GetDouble(event, "y", &y);
+
+  std::vector<INPUT> inputs;
+  if (type == "move") {
+    if (!has_pos) {
+      return false;
+    }
+    inputs.push_back(AbsoluteMove(x, y));
+  } else if (type == "down" || type == "up" || type == "click") {
+    DWORD down_flag = 0;
+    DWORD up_flag = 0;
+    if (!ButtonFlags(event, &down_flag, &up_flag)) {
+      return false;
+    }
+    if (has_pos) {
+      inputs.push_back(AbsoluteMove(x, y));
+    }
+    if (type == "down" || type == "click") {
+      inputs.push_back(MouseInput(down_flag, 0, 0, 0));
+    }
+    if (type == "up" || type == "click") {
+      inputs.push_back(MouseInput(up_flag, 0, 0, 0));
+    }
+  } else if (type == "wheel" || type == "scroll") {
+    // deltaY/deltaX are in wheel notches (1 notch = WHEEL_DELTA).
+    // Positive deltaY scrolls up (away from the user), matching the
+    // Windows convention; senders using browser-style deltas must negate.
+    double delta_y = 0;
+    double delta_x = 0;
+    if (!GetDouble(event, "deltaY", &delta_y)) {
+      GetDouble(event, "delta", &delta_y);
+    }
+    GetDouble(event, "deltaX", &delta_x);
+    if (delta_y == 0 && delta_x == 0) {
+      return false;
+    }
+    if (has_pos) {
+      inputs.push_back(AbsoluteMove(x, y));
+    }
+    if (delta_y != 0) {
+      LONG amount = static_cast<LONG>(std::lround(delta_y * WHEEL_DELTA));
+      inputs.push_back(MouseInput(MOUSEEVENTF_WHEEL, 0, 0,
+                                  static_cast<DWORD>(amount)));
+    }
+    if (delta_x != 0) {
+      LONG amount = static_cast<LONG>(std::lround(delta_x * WHEEL_DELTA));
+      inputs.push_back(MouseInput(MOUSEEVENTF_HWHEEL, 0, 0,
+                                  static_cast<DWORD>(amount)));
+    }
+  } else {
+    return false;
+  }
+  return SendInputs(&inputs);
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard
+// ---------------------------------------------------------------------------
+
+bool IsExtendedKey(WORD vk) {
+  switch (vk) {
+    case VK_RCONTROL:
+    case VK_RMENU:
+    case VK_INSERT:
+    case VK_DELETE:
+    case VK_HOME:
+    case VK_END:
+    case VK_PRIOR:  // PageUp
+    case VK_NEXT:   // PageDown
+    case VK_LEFT:
+    case VK_RIGHT:
+    case VK_UP:
+    case VK_DOWN:
+    case VK_NUMLOCK:
+    case VK_DIVIDE:
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_APPS:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Resolves a key name ("Enter", "ArrowLeft", "F5", "a", "7", ...) to a
+// virtual-key code. Returns 0 when unknown.
+WORD VirtualKeyForName(const std::string& raw_name) {
+  if (raw_name.size() == 1) {
+    unsigned char c = static_cast<unsigned char>(raw_name[0]);
+    if (std::isalpha(c)) {
+      return static_cast<WORD>(std::toupper(c));
+    }
+    if (std::isdigit(c)) {
+      return static_cast<WORD>(c);
+    }
+    if (c == ' ') {
+      return VK_SPACE;
+    }
+    SHORT scan = ::VkKeyScanW(static_cast<WCHAR>(c));
+    if (scan != -1) {
+      // Low byte is the VK; shift state in the high byte is ignored, so
+      // punctuation that needs Shift on the local layout may come out
+      // unshifted. Senders that need exact characters should use "text".
+      return static_cast<WORD>(scan & 0xFF);
+    }
+    return 0;
+  }
+
+  std::string name = ToLower(raw_name);
+  // F1..F24
+  if (name.size() >= 2 && name.size() <= 3 && name[0] == 'f' &&
+      std::isdigit(static_cast<unsigned char>(name[1])) &&
+      (name.size() == 2 ||
+       std::isdigit(static_cast<unsigned char>(name[2])))) {
+    int n = std::stoi(name.substr(1));
+    if (n >= 1 && n <= 24) {
+      return static_cast<WORD>(VK_F1 + n - 1);
+    }
+    return 0;
+  }
+
+  static const std::unordered_map<std::string, WORD> kNamedKeys = {
+      {"enter", VK_RETURN},     {"return", VK_RETURN},
+      {"escape", VK_ESCAPE},    {"esc", VK_ESCAPE},
+      {"backspace", VK_BACK},   {"tab", VK_TAB},
+      {"space", VK_SPACE},      {"shift", VK_SHIFT},
+      {"shiftleft", VK_LSHIFT}, {"shiftright", VK_RSHIFT},
+      {"control", VK_CONTROL},  {"ctrl", VK_CONTROL},
+      {"controlleft", VK_LCONTROL}, {"controlright", VK_RCONTROL},
+      {"alt", VK_MENU},         {"altleft", VK_LMENU},
+      {"altright", VK_RMENU},   {"meta", VK_LWIN},
+      {"win", VK_LWIN},         {"super", VK_LWIN},
+      {"capslock", VK_CAPITAL}, {"insert", VK_INSERT},
+      {"delete", VK_DELETE},    {"del", VK_DELETE},
+      {"home", VK_HOME},        {"end", VK_END},
+      {"pageup", VK_PRIOR},     {"pagedown", VK_NEXT},
+      {"arrowleft", VK_LEFT},   {"left", VK_LEFT},
+      {"arrowright", VK_RIGHT}, {"right", VK_RIGHT},
+      {"arrowup", VK_UP},       {"up", VK_UP},
+      {"arrowdown", VK_DOWN},   {"down", VK_DOWN},
+      {"numlock", VK_NUMLOCK},  {"printscreen", VK_SNAPSHOT},
+      {"pause", VK_PAUSE},      {"contextmenu", VK_APPS},
+  };
+  auto it = kNamedKeys.find(name);
+  if (it != kNamedKeys.end()) {
+    return it->second;
+  }
+  return 0;
+}
+
+INPUT KeyInput(WORD vk, bool down) {
+  INPUT input{};
+  input.type = INPUT_KEYBOARD;
+  input.ki.wVk = vk;
+  input.ki.wScan = 0;
+  input.ki.dwFlags = (down ? 0 : KEYEVENTF_KEYUP) |
+                     (IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
+  input.ki.time = 0;
+  input.ki.dwExtraInfo = 0;
+  return input;
+}
+
+// Types a UTF-8 string via KEYEVENTF_UNICODE, bypassing keyboard layout.
+// The string is converted to UTF-16 first; surrogate pairs are sent as
+// two code units, which Windows reassembles.
+bool InjectText(const std::string& utf8) {
+  if (utf8.empty()) {
+    return false;
+  }
+  int wide_len = ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                       static_cast<int>(utf8.size()),
+                                       nullptr, 0);
+  if (wide_len <= 0) {
+    return false;
+  }
+  std::wstring wide(static_cast<size_t>(wide_len), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                        static_cast<int>(utf8.size()), wide.data(), wide_len);
+
+  std::vector<INPUT> inputs;
+  inputs.reserve(wide.size() * 2);
+  for (wchar_t unit : wide) {
+    for (bool down : {true, false}) {
+      INPUT input{};
+      input.type = INPUT_KEYBOARD;
+      input.ki.wVk = 0;
+      input.ki.wScan = static_cast<WORD>(unit);
+      input.ki.dwFlags = KEYEVENTF_UNICODE | (down ? 0 : KEYEVENTF_KEYUP);
+      input.ki.time = 0;
+      input.ki.dwExtraInfo = 0;
+      inputs.push_back(input);
+    }
+  }
+  return SendInputs(&inputs);
+}
+
+bool InjectKey(const EncodableMap& event, const std::string& type) {
+  std::string text;
+  if (GetString(event, "text", &text) && !text.empty()) {
+    return InjectText(text);
+  }
+
+  WORD vk = 0;
+  double vk_value = 0;
+  std::string key_name;
+  if (GetDouble(event, "vk", &vk_value) && vk_value > 0 && vk_value <= 0xFF) {
+    vk = static_cast<WORD>(vk_value);
+  } else if (GetString(event, "key", &key_name)) {
+    vk = VirtualKeyForName(key_name);
+  }
+  if (vk == 0) {
+    return false;
+  }
+
+  std::vector<INPUT> inputs;
+  if (type == "down" || type == "press") {
+    inputs.push_back(KeyInput(vk, true));
+  }
+  if (type == "up" || type == "press") {
+    inputs.push_back(KeyInput(vk, false));
+  }
+  if (inputs.empty()) {
+    return false;
+  }
+  return SendInputs(&inputs);
+}
+
+bool InjectEvent(const EncodableMap& event) {
+  std::string kind;
+  std::string type;
+  if (!GetString(event, "kind", &kind)) {
+    return false;
+  }
+  GetString(event, "type", &type);
+  kind = ToLower(kind);
+  type = ToLower(type);
+
+  if (kind == "mouse") {
+    return InjectMouse(event, type);
+  }
+  if (kind == "key" || kind == "keyboard") {
+    if (type.empty()) {
+      type = "press";
+    }
+    return InjectKey(event, type);
+  }
+  if (kind == "text") {
+    std::string text;
+    return GetString(event, "text", &text) && InjectText(text);
+  }
+  return false;
+}
+
+std::unique_ptr<flutter::MethodChannel<EncodableValue>> g_channel;
+
+}  // namespace
+
+void RegisterInputInjectorPlugin(flutter::BinaryMessenger* messenger) {
+  if (messenger == nullptr || g_channel != nullptr) {
+    return;
+  }
+  g_channel = std::make_unique<flutter::MethodChannel<EncodableValue>>(
+      messenger, "mydesk/input",
+      &flutter::StandardMethodCodec::GetInstance());
+  g_channel->SetMethodCallHandler(
+      [](const flutter::MethodCall<EncodableValue>& call,
+         std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
+        if (call.method_name() != "inject") {
+          result->NotImplemented();
+          return;
+        }
+        const EncodableValue* arguments = call.arguments();
+        const EncodableMap* event =
+            arguments == nullptr
+                ? nullptr
+                : std::get_if<EncodableMap>(arguments);
+        if (event == nullptr) {
+          result->Error("bad_arguments", "inject expects a map event");
+          return;
+        }
+        if (InjectEvent(*event)) {
+          result->Success(EncodableValue(true));
+        } else {
+          // Also reached when SendInput is blocked, e.g. the foreground
+          // window runs elevated (UIPI) or a secure desktop is showing.
+          result->Error("inject_failed",
+                        "event not injected, GetLastError=" +
+                            std::to_string(::GetLastError()));
+        }
+      });
+}

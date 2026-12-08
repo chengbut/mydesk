@@ -1,14 +1,44 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' show min;
 
 import 'package:web_socket_channel/web_socket_channel.dart';
+
+/// 信令连接状态，供 UI 订阅展示。
+enum SignalingConnectionState {
+  /// 未连接：尚未调用 connect，或已主动 close（不再自动重连）。
+  disconnected,
+
+  /// 正在建立连接或断线后等待/进行重连（含首次连接尝试）。
+  reconnecting,
+
+  /// 已连接并完成设备号 register，可收发信令。
+  connected,
+}
 
 /// 信令抽象层：只负责按设备号转发 JSON 消息，不承载画面数据。
 /// 画面与控制事件走 WebRTC P2P 数据通道。
 abstract class SignalingClient {
   Stream<Map<String, dynamic>> get messages;
+
+  /// 连接状态流。订阅时先立即收到当前状态，之后随变化推送，
+  /// UI 无需先读 [connectionState] 再订阅、也不怕错过中间状态。
+  Stream<SignalingConnectionState> get connectionStates;
+
+  /// 当前连接状态（同步读取）。
+  SignalingConnectionState get connectionState;
+
+  /// 连接并以 [deviceId] 注册上线。首次尝试失败不抛错：
+  /// 状态进入 reconnecting 并在后台按指数退避自动重连、重连成功后
+  /// 自动重新 register 同一设备号。close 之后再调用抛 [StateError]。
   Future<void> connect(String deviceId);
+
+  /// 转发信令。未连接（reconnecting/disconnected）时直接丢弃不排队：
+  /// offer/ICE 等信令过期后重发有害无益，上层应在恢复连接后重新协商。
   void send(String toDeviceId, Map<String, dynamic> message);
+
+  /// 主动关闭：停止心跳与自动重连，状态回到 disconnected。
+  /// 关闭后本实例不可再用，需要重新创建。
   Future<void> close();
 }
 
@@ -18,53 +48,232 @@ abstract class SignalingClient {
 /// 协议：
 /// - 连接后客户端发 {"type":"register","deviceId":"123456789"}
 /// - 转发消息 {"type":"signal","from":"...","to":"...","data":{...}}
+/// - 心跳 {"type":"ping"}：参考服务器对未知 type 直接忽略，
+///   只起保活（防 NAT/代理掐空闲连接）作用；服务器若回 {"type":"pong"}
+///   会被吞掉不转发给上层。半开连接靠 socket 的 error/done 检出后重连。
+///
+/// 断线自动重连：指数退避（[initialReconnectDelay] 起、每次翻倍、
+/// 上限 [maxReconnectDelay]），连上后自动重新 register 设备号。
 class WebSocketSignaling implements SignalingClient {
-  WebSocketSignaling(this.url);
+  WebSocketSignaling(
+    this.url, {
+    this.heartbeatInterval = const Duration(seconds: 25),
+    this.initialReconnectDelay = const Duration(seconds: 1),
+    this.maxReconnectDelay = const Duration(seconds: 30),
+  });
 
   final String url;
+
+  /// 心跳 ping 间隔；为 Duration.zero 时不发心跳。
+  final Duration heartbeatInterval;
+
+  /// 首次重连等待，之后每次失败翻倍。
+  final Duration initialReconnectDelay;
+
+  /// 重连等待上限。
+  final Duration maxReconnectDelay;
+
   WebSocketChannel? _channel;
+  StreamSubscription<dynamic>? _subscription;
   final _controller = StreamController<Map<String, dynamic>>.broadcast();
+  final _stateController =
+      StreamController<SignalingConnectionState>.broadcast();
   String _deviceId = '';
+  SignalingConnectionState _state = SignalingConnectionState.disconnected;
+
+  bool _closed = false;
+  bool _connecting = false;
+  int _generation = 0;
+  int _reconnectAttempt = 0;
+  Timer? _reconnectTimer;
+  Timer? _heartbeatTimer;
 
   @override
   Stream<Map<String, dynamic>> get messages => _controller.stream;
 
   @override
-  Future<void> connect(String deviceId) async {
-    _deviceId = deviceId;
-    _channel = WebSocketChannel.connect(Uri.parse(url));
-    await _channel!.ready;
-    _channel!.sink.add(jsonEncode({'type': 'register', 'deviceId': deviceId}));
-    _channel!.stream.listen(
-      (raw) {
-        try {
-          final decoded = jsonDecode(raw as String) as Map<String, dynamic>;
-          if (decoded['type'] == 'signal') {
-            final data = decoded['data'] as Map<String, dynamic>;
-            data['from'] = decoded['from'];
-            _controller.add(data);
-          }
-        } catch (_) {
-          // 忽略无法解析的信令帧。
-        }
+  SignalingConnectionState get connectionState => _state;
+
+  @override
+  Stream<SignalingConnectionState> get connectionStates {
+    late StreamController<SignalingConnectionState> controller;
+    StreamSubscription<SignalingConnectionState>? subscription;
+    controller = StreamController<SignalingConnectionState>(
+      onListen: () {
+        controller.add(_state);
+        subscription = _stateController.stream.listen(
+          controller.add,
+          onError: controller.addError,
+          onDone: controller.close,
+        );
       },
-      onError: _controller.addError,
+      onCancel: () => subscription?.cancel(),
     );
+    return controller.stream;
+  }
+
+  void _setState(SignalingConnectionState state) {
+    if (_state == state) return;
+    _state = state;
+    if (!_stateController.isClosed) _stateController.add(state);
+  }
+
+  @override
+  Future<void> connect(String deviceId) async {
+    if (_closed) {
+      throw StateError('WebSocketSignaling 已关闭，请重新创建实例');
+    }
+    final deviceChanged = _deviceId != deviceId;
+    _deviceId = deviceId;
+    if (_state == SignalingConnectionState.connected) {
+      // 已在线只换设备号：重新 register 即可，不重建连接。
+      if (deviceChanged) _sendRegister();
+      return;
+    }
+    if (_connecting) return;
+    // 正等退避计时：显式调用视为手动重试，立即尝试。
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _setState(SignalingConnectionState.reconnecting);
+    await _attemptConnect();
+  }
+
+  Future<void> _attemptConnect() async {
+    if (_closed || _connecting) return;
+    _connecting = true;
+    final generation = ++_generation;
+    try {
+      final channel = WebSocketChannel.connect(Uri.parse(url));
+      _channel = channel;
+      // 先订阅再 register，避免注册后对方立刻发来的信令丢失；
+      // 握手期出错也走统一的断线处理。
+      _subscription = channel.stream.listen(
+        (raw) => _onRawMessage(generation, raw),
+        onError: (Object _, StackTrace __) => _handleDrop(generation),
+        onDone: () => _handleDrop(generation),
+      );
+      await channel.ready;
+      if (_closed || generation != _generation) return;
+      _sendRegister();
+      _reconnectAttempt = 0;
+      _setState(SignalingConnectionState.connected);
+      _startHeartbeat(generation);
+    } catch (_) {
+      // 首次失败与重连失败统一在此排下一次退避重连，不向上抛。
+      _handleDrop(generation);
+    } finally {
+      _connecting = false;
+    }
+  }
+
+  void _onRawMessage(int generation, dynamic raw) {
+    if (generation != _generation || raw is! String) return;
+    try {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      if (decoded['type'] == 'signal') {
+        final data = decoded['data'];
+        if (data is Map) {
+          final message = data.cast<String, dynamic>();
+          message['from'] = decoded['from'];
+          if (!_controller.isClosed) _controller.add(message);
+        }
+      }
+      // ping/pong 及其它帧不转发给上层。
+    } catch (_) {
+      // 忽略无法解析的信令帧。
+    }
+  }
+
+  /// 当前连接已断（出错、被关、发送失败）：清理并排退避重连。
+  /// generation 不符说明是旧连接的迟到回调，直接忽略。
+  void _handleDrop(int generation) {
+    if (_closed || generation != _generation) return;
+    _generation++;
+    _stopHeartbeat();
+    final subscription = _subscription;
+    _subscription = null;
+    unawaited(subscription?.cancel() ?? Future<void>.value());
+    final channel = _channel;
+    _channel = null;
+    if (channel != null) {
+      unawaited(channel.sink.close().catchError((Object _) {}));
+    }
+    _setState(SignalingConnectionState.reconnecting);
+    _scheduleReconnect();
+  }
+
+  void _scheduleReconnect() {
+    if (_closed || _reconnectTimer != null) return;
+    final factor = 1 << min(_reconnectAttempt, 10);
+    _reconnectAttempt++;
+    var delay = initialReconnectDelay * factor;
+    if (delay > maxReconnectDelay) delay = maxReconnectDelay;
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      unawaited(_attemptConnect());
+    });
+  }
+
+  void _startHeartbeat(int generation) {
+    _stopHeartbeat();
+    if (heartbeatInterval <= Duration.zero) return;
+    _heartbeatTimer = Timer.periodic(heartbeatInterval, (_) {
+      if (_closed || generation != _generation) return;
+      try {
+        _channel?.sink.add(jsonEncode({'type': 'ping'}));
+      } catch (_) {
+        _handleDrop(generation);
+      }
+    });
+  }
+
+  void _stopHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+  }
+
+  void _sendRegister() {
+    _channel?.sink.add(jsonEncode({'type': 'register', 'deviceId': _deviceId}));
   }
 
   @override
   void send(String toDeviceId, Map<String, dynamic> message) {
-    _channel?.sink.add(jsonEncode({
-      'type': 'signal',
-      'from': _deviceId,
-      'to': toDeviceId,
-      'data': message,
-    }));
+    if (_state != SignalingConnectionState.connected || _channel == null) {
+      return;
+    }
+    try {
+      _channel!.sink.add(jsonEncode({
+        'type': 'signal',
+        'from': _deviceId,
+        'to': toDeviceId,
+        'data': message,
+      }));
+    } catch (_) {
+      _handleDrop(_generation);
+    }
   }
 
   @override
   Future<void> close() async {
-    await _channel?.sink.close();
+    if (_closed) return;
+    _closed = true;
+    _generation++;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _stopHeartbeat();
+    await _subscription?.cancel();
+    _subscription = null;
+    final channel = _channel;
+    _channel = null;
+    if (channel != null) {
+      try {
+        await channel.sink.close().timeout(const Duration(seconds: 2));
+      } catch (_) {
+        // 对端已断时关闭可能报错/超时，不阻塞本地收尾。
+      }
+    }
+    _setState(SignalingConnectionState.disconnected);
     await _controller.close();
+    await _stateController.close();
   }
 }

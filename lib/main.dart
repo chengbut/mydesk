@@ -2,15 +2,20 @@ import 'dart:io' show Platform;
 import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'services/device_identity.dart';
 import 'services/peer_session.dart';
+import 'services/quality_settings.dart';
 import 'services/signaling.dart';
 
 void main() => runApp(const MyDeskApp());
+
+/// 与 pubspec.yaml version 同步，每版递增。
+const kAppVersion = '0.1.1';
 
 const _teal = Color(0xFF2DD4BF);
 const _blue = Color(0xFF2563EB);
@@ -272,6 +277,7 @@ class _GlassField extends StatelessWidget {
     this.helper,
     this.obscure = false,
     this.keyboardType,
+    this.onSubmitted,
   });
 
   final TextEditingController controller;
@@ -281,6 +287,7 @@ class _GlassField extends StatelessWidget {
   final String? helper;
   final bool obscure;
   final TextInputType? keyboardType;
+  final ValueChanged<String>? onSubmitted;
 
   @override
   Widget build(BuildContext context) {
@@ -296,6 +303,7 @@ class _GlassField extends StatelessWidget {
       controller: controller,
       obscureText: obscure,
       keyboardType: keyboardType,
+      onSubmitted: onSubmitted,
       style: const TextStyle(color: Colors.white, fontSize: 16),
       cursorColor: _teal,
       decoration: InputDecoration(
@@ -319,9 +327,10 @@ class _GlassField extends StatelessWidget {
 }
 
 class _StatusPill extends StatelessWidget {
-  const _StatusPill({required this.text});
+  const _StatusPill({required this.text, this.dotColor = _teal});
 
   final String text;
+  final Color dotColor;
 
   @override
   Widget build(BuildContext context) {
@@ -335,11 +344,11 @@ class _StatusPill extends StatelessWidget {
             Container(
               width: 9,
               height: 9,
-              decoration: const BoxDecoration(
+              decoration: BoxDecoration(
                 shape: BoxShape.circle,
-                color: _teal,
+                color: dotColor,
                 boxShadow: [
-                  BoxShadow(color: _teal, blurRadius: 10, spreadRadius: 1),
+                  BoxShadow(color: dotColor, blurRadius: 10, spreadRadius: 1),
                 ],
               ),
             ),
@@ -375,6 +384,7 @@ class _HomePageState extends State<HomePage> {
   final _signalingController =
       TextEditingController(text: 'ws://192.168.31.122:8080');
   String? _onlineError;
+  QualityPreset _qualityPreset = QualitySettings.defaultPreset;
 
   bool get _isIOS => !kIsWeb && Platform.isIOS;
 
@@ -386,14 +396,30 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _bootstrap() async {
     final identity = await DeviceIdentity.load();
+    final qualityPreset = await QualitySettings.load();
     if (!mounted) return;
-    setState(() => _identity = identity);
+    setState(() {
+      _identity = identity;
+      _qualityPreset = qualityPreset;
+    });
     // 启动即注册上线等待被连，不用先手动点连接。
+    // 信令 connect 失败不抛错、后台自动重连，真实状态看状态 pill，
+    // 这里的 catch 只兜初始化本身的异常。
     try {
       await _ensureSession();
     } catch (e) {
       if (!mounted) return;
-      setState(() => _onlineError = '信令连接失败：$e');
+      setState(() => _onlineError = '初始化失败：$e');
+    }
+  }
+
+  Future<void> _selectQuality(QualityPreset preset) async {
+    setState(() => _qualityPreset = preset);
+    final session = _session;
+    if (session != null) {
+      await session.setQualityPreset(preset);
+    } else {
+      await QualitySettings.save(preset);
     }
   }
 
@@ -483,6 +509,12 @@ class _HomePageState extends State<HomePage> {
       _remotePasswordController.text,
     );
     if (!mounted) return;
+    // 信令未连时 connectTo 不发起连接并说明原因，留在首页看状态，
+    // 不进远程页对着黑屏等。
+    if (session.signalingState != SignalingConnectionState.connected) {
+      setState(() {});
+      return;
+    }
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => RemotePage(session: session)),
@@ -549,7 +581,7 @@ class _HomePageState extends State<HomePage> {
                                   ),
                                 ),
                                 Text(
-                                  'P2P 远程观看与操作',
+                                  'P2P 远程观看与操作 · v$kAppVersion',
                                   style: TextStyle(
                                     color:
                                         Colors.white.withValues(alpha: 0.65),
@@ -680,15 +712,126 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                         const SizedBox(height: 20),
+                        _GlassCard(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Row(
+                                children: [
+                                  Icon(Icons.tune_rounded, color: _teal),
+                                  SizedBox(width: 10),
+                                  Text(
+                                    '设置',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 19,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 16),
+                              Text(
+                                '画质（本机被连接共享时生效）',
+                                style: TextStyle(
+                                  color: Colors.white.withValues(alpha: 0.75),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Wrap(
+                                spacing: 10,
+                                runSpacing: 10,
+                                children: [
+                                  for (final preset in QualityPreset.values)
+                                    ChoiceChip(
+                                      label: Text(
+                                        '${preset.label} '
+                                        '${preset.width}×${preset.height}',
+                                      ),
+                                      selected: _qualityPreset == preset,
+                                      onSelected: (_) =>
+                                          _selectQuality(preset),
+                                      selectedColor:
+                                          _teal.withValues(alpha: 0.35),
+                                      backgroundColor: Colors.white
+                                          .withValues(alpha: 0.08),
+                                      labelStyle: const TextStyle(
+                                        color: Colors.white,
+                                      ),
+                                      side: BorderSide(
+                                        color: Colors.white
+                                            .withValues(alpha: 0.25),
+                                      ),
+                                      showCheckmark: false,
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '同步剪贴板（连接校验通过后生效）',
+                                      style: TextStyle(
+                                        color: Colors.white
+                                            .withValues(alpha: 0.85),
+                                      ),
+                                    ),
+                                  ),
+                                  if (_session != null)
+                                    AnimatedBuilder(
+                                      animation: _session!,
+                                      builder: (_, __) => Switch(
+                                        value: _session!.clipboardEnabled,
+                                        activeThumbColor: _teal,
+                                        onChanged: (value) => _session!
+                                            .setClipboardEnabled(value),
+                                      ),
+                                    )
+                                  else
+                                    const Switch(
+                                      value: true,
+                                      onChanged: null,
+                                    ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 20),
                         if (_session != null)
                           AnimatedBuilder(
                             animation: _session!,
-                            builder: (_, __) => _StatusPill(
-                              text: '状态：${_session!.statusText}',
-                            ),
+                            builder: (_, __) {
+                              final session = _session!;
+                              final dotColor = switch (
+                                  session.signalingState) {
+                                SignalingConnectionState.connected => _teal,
+                                SignalingConnectionState.reconnecting =>
+                                  Colors.amber,
+                                SignalingConnectionState.disconnected =>
+                                  Colors.redAccent,
+                              };
+                              return Column(
+                                children: [
+                                  _StatusPill(
+                                    text: '${session.signalingStatusText}'
+                                        ' · 状态：${session.statusText}',
+                                    dotColor: dotColor,
+                                  ),
+                                  if (session.noticeText.isNotEmpty) ...[
+                                    const SizedBox(height: 12),
+                                    _StatusPill(text: session.noticeText),
+                                  ],
+                                ],
+                              );
+                            },
                           )
                         else if (_onlineError != null)
-                          _StatusPill(text: _onlineError!),
+                          _StatusPill(
+                            text: _onlineError!,
+                            dotColor: Colors.redAccent,
+                          ),
                         const SizedBox(height: 18),
                         _GlassCard(
                           radius: 22,
@@ -727,10 +870,42 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-class RemotePage extends StatelessWidget {
+class RemotePage extends StatefulWidget {
   const RemotePage({super.key, required this.session});
 
   final PeerSession session;
+
+  @override
+  State<RemotePage> createState() => _RemotePageState();
+}
+
+class _RemotePageState extends State<RemotePage> {
+  final _textController = TextEditingController();
+  bool _showKeyboard = false;
+
+  /// 最近一次指针位置：pan 结束/手势取消时没有位置参数，
+  /// 靠它补发 up，避免远端左键按下后不释放。
+  Offset _lastPointerPos = Offset.zero;
+
+  PeerSession get session => widget.session;
+
+  @override
+  void dispose() {
+    _textController.dispose();
+    super.dispose();
+  }
+
+  void _sendText() {
+    final text = _textController.text;
+    if (text.isEmpty) return;
+    // 软键盘文本按 Unicode 直接输入（协议 kind: 'text'）。
+    session.sendInput({'kind': 'text', 'text': text});
+    _textController.clear();
+  }
+
+  void _sendKey(String key) {
+    session.sendInput({'kind': 'key', 'type': 'press', 'key': key});
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -741,23 +916,75 @@ class RemotePage extends StatelessWidget {
           Positioned.fill(
             child: LayoutBuilder(
               builder: (context, constraints) {
-                void sendPointer(String type, Offset pos) {
+                void sendPointer(
+                  String type,
+                  Offset pos, {
+                  String button = 'left',
+                }) {
+                  _lastPointerPos = pos;
                   session.sendInput({
                     'kind': 'mouse',
                     'type': type,
                     'x': pos.dx / constraints.maxWidth,
                     'y': pos.dy / constraints.maxHeight,
+                    'button': button,
                   });
                 }
 
-                return GestureDetector(
-                  onTapDown: (d) => sendPointer('down', d.localPosition),
-                  onTapUp: (d) => sendPointer('up', d.localPosition),
-                  onPanUpdate: (d) => sendPointer('move', d.localPosition),
-                  child: RTCVideoView(
-                    session.remoteRenderer,
-                    objectFit:
-                        RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                return Listener(
+                  onPointerSignal: (event) {
+                    if (event is! PointerScrollEvent) return;
+                    // Flutter scrollDelta 正 dy 为向下滚；协议 deltaY
+                    // 正为向上滚（格数），故取负并按约 100 逻辑像素一格换算。
+                    session.sendInput({
+                      'kind': 'mouse',
+                      'type': 'wheel',
+                      'x': event.localPosition.dx / constraints.maxWidth,
+                      'y': event.localPosition.dy / constraints.maxHeight,
+                      'deltaY': -event.scrollDelta.dy / 100,
+                      'deltaX': event.scrollDelta.dx / 100,
+                    });
+                  },
+                  child: GestureDetector(
+                    // tap 用 click 一次发完；拖动才 down/move/up，
+                    // 避免 tap 与 pan 抢手势时误发 up 或左键不释放。
+                    onTapUp: (d) => sendPointer('click', d.localPosition),
+                    onPanStart: (d) => sendPointer('down', d.localPosition),
+                    onPanUpdate: (d) => sendPointer('move', d.localPosition),
+                    onPanEnd: (_) => sendPointer('up', _lastPointerPos),
+                    onPanCancel: () => sendPointer('up', _lastPointerPos),
+                    // 桌面右键 / 中键。
+                    onSecondaryTapDown: (d) => sendPointer(
+                      'down',
+                      d.localPosition,
+                      button: 'right',
+                    ),
+                    onSecondaryTapUp: (d) => sendPointer(
+                      'up',
+                      d.localPosition,
+                      button: 'right',
+                    ),
+                    onTertiaryTapDown: (d) => sendPointer(
+                      'down',
+                      d.localPosition,
+                      button: 'middle',
+                    ),
+                    onTertiaryTapUp: (d) => sendPointer(
+                      'up',
+                      d.localPosition,
+                      button: 'middle',
+                    ),
+                    // 触屏长按 = 右键单击（tap 此时未发出左键，无需释放）。
+                    onLongPressStart: (d) => sendPointer(
+                      'click',
+                      d.localPosition,
+                      button: 'right',
+                    ),
+                    child: RTCVideoView(
+                      session.remoteRenderer,
+                      objectFit:
+                          RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                    ),
                   ),
                 );
               },
@@ -772,27 +999,39 @@ class RemotePage extends StatelessWidget {
                     const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
                 child: Row(
                   children: [
-                    Container(
-                      width: 9,
-                      height: 9,
-                      decoration: const BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: _teal,
-                        boxShadow: [
-                          BoxShadow(
-                            color: _teal,
-                            blurRadius: 10,
-                            spreadRadius: 1,
+                    AnimatedBuilder(
+                      animation: session,
+                      builder: (_, __) {
+                        final dotColor = switch (session.signalingState) {
+                          SignalingConnectionState.connected => _teal,
+                          SignalingConnectionState.reconnecting => Colors.amber,
+                          SignalingConnectionState.disconnected =>
+                            Colors.redAccent,
+                        };
+                        return Container(
+                          width: 9,
+                          height: 9,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: dotColor,
+                            boxShadow: [
+                              BoxShadow(
+                                color: dotColor,
+                                blurRadius: 10,
+                                spreadRadius: 1,
+                              ),
+                            ],
                           ),
-                        ],
-                      ),
+                        );
+                      },
                     ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: AnimatedBuilder(
                         animation: session,
                         builder: (_, __) => Text(
-                          session.statusText,
+                          '${session.statusText} · '
+                          '${session.signalingStatusText}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -802,6 +1041,13 @@ class RemotePage extends StatelessWidget {
                           ),
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 12),
+                    _GlassButton(
+                      label: '键盘',
+                      icon: Icons.keyboard_rounded,
+                      onPressed: () =>
+                          setState(() => _showKeyboard = !_showKeyboard),
                     ),
                     const SizedBox(width: 12),
                     _GlassButton(
@@ -817,6 +1063,65 @@ class RemotePage extends StatelessWidget {
               ),
             ),
           ),
+          if (_showKeyboard)
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 16,
+              child: SafeArea(
+                child: _GlassCard(
+                  radius: 24,
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _GlassField(
+                              controller: _textController,
+                              label: '发送文本到对方',
+                              icon: Icons.keyboard_rounded,
+                              onSubmitted: (_) => _sendText(),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          _GlassButton(
+                            label: '发送',
+                            icon: Icons.send_rounded,
+                            primary: true,
+                            onPressed: _sendText,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final key in const [
+                            'Escape',
+                            'Tab',
+                            'Enter',
+                            'Backspace',
+                            'ArrowLeft',
+                            'ArrowUp',
+                            'ArrowDown',
+                            'ArrowRight',
+                          ])
+                            _GlassButton(
+                              label: key,
+                              icon: Icons.keyboard_return_rounded,
+                              onPressed: () => _sendKey(key),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
