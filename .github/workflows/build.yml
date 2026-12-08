@@ -1,0 +1,92 @@
+name: Build mydesk
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate platform folders
+        shell: bash
+        run: |
+          cp -r lib /tmp/mydesk-lib && cp pubspec.yaml /tmp/mydesk-pubspec.yaml
+          flutter create --platforms=windows --project-name mydesk --org com.mydesk .
+          rm -rf lib && cp -r /tmp/mydesk-lib lib && cp /tmp/mydesk-pubspec.yaml pubspec.yaml
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mydesk-windows
+          path: build/windows/x64/runner/Release/
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate platform folders
+        run: |
+          cp -r lib /tmp/mydesk-lib && cp pubspec.yaml /tmp/mydesk-pubspec.yaml
+          flutter create --platforms=macos --project-name mydesk --org com.mydesk .
+          rm -rf lib && cp -r /tmp/mydesk-lib lib && cp /tmp/mydesk-pubspec.yaml pubspec.yaml
+      - run: flutter pub get
+      - run: flutter build macos --release
+      - name: Package dmg
+        run: |
+          APP=$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app')
+          hdiutil create -volname mydesk -srcfolder "$APP" -ov -format UDZO mydesk-macos.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mydesk-macos-dmg
+          path: mydesk-macos.dmg
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate platform folders
+        run: |
+          cp -r lib /tmp/mydesk-lib && cp pubspec.yaml /tmp/mydesk-pubspec.yaml
+          flutter create --platforms=ios --project-name mydesk --org com.mydesk .
+          rm -rf lib && cp -r /tmp/mydesk-lib lib && cp /tmp/mydesk-pubspec.yaml pubspec.yaml
+      - run: flutter pub get
+      - run: flutter build ios --release --no-codesign
+      - name: Package unsigned ipa
+        run: |
+          mkdir -p Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r mydesk-ios-unsigned.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mydesk-ios-unsigned-ipa
+          path: mydesk-ios-unsigned.ipa
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate platform folders
+        run: |
+          cp -r lib /tmp/mydesk-lib && cp pubspec.yaml /tmp/mydesk-pubspec.yaml
+          flutter create --platforms=android --project-name mydesk --org com.mydesk .
+          rm -rf lib && cp -r /tmp/mydesk-lib lib && cp /tmp/mydesk-pubspec.yaml pubspec.yaml
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mydesk-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
