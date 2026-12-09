@@ -29,6 +29,8 @@ jobs:
           path: build/windows/x64/runner/Release/
 
   macos:
+    # 0.1.4 起只做 Windows+iOS 两端，其余 job 暂时禁用（代码保留）。
+    if: false
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -72,13 +74,15 @@ jobs:
         run: |
           mkdir -p Payload
           cp -r build/ios-derived/Build/Products/Release-iphoneos/Runner.app Payload/
-          zip -r mydesk-0.1.2-ios-unsigned.ipa Payload
+          zip -r mydesk-0.1.4-ios-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: mydesk-ios-unsigned-ipa
-          path: mydesk-0.1.2-ios-unsigned.ipa
+          path: mydesk-0.1.4-ios-unsigned.ipa
 
   android:
+    # 0.1.4 起只做 Windows+iOS 两端，其余 job 暂时禁用（代码保留）。
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,6 +102,8 @@ jobs:
           path: build/app/outputs/flutter-apk/app-release.apk
 
   android-tv:
+    # 0.1.4 起只做 Windows+iOS 两端，其余 job 暂时禁用（代码保留）。
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -114,8 +120,8 @@ jobs:
       - run: flutter pub get
       - run: flutter build apk --release --dart-define=TV=true
       - name: Name TV apk
-        run: cp build/app/outputs/flutter-apk/app-release.apk mydesk-0.1.2-tv-android.apk
+        run: cp build/app/outputs/flutter-apk/app-release.apk mydesk-0.1.4-tv-android.apk
       - uses: actions/upload-artifact@v4
         with:
           name: mydesk-android-tv-apk
-          path: mydesk-0.1.2-tv-android.apk
+          path: mydesk-0.1.4-tv-android.apk
