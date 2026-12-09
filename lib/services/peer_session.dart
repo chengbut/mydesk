@@ -39,7 +39,7 @@ class PeerSession extends ChangeNotifier {
       // 通道在连接流程中才创建，先给守卫发送端，通道就绪后 attachSender 补绑。
       send: (message) => _sendFileMessage(message),
       enabled: false,
-      bufferedAmount: () => _fileChannel?.bufferedAmount ?? 0,
+      bufferedAmount: () => _fileBufferedAmount,
       onProgress: _onFileProgress,
       onFileReceived: (file) => unawaited(_saveReceivedFile(file)),
       onError: (reason) => _setNotice(reason),
@@ -81,6 +81,7 @@ class PeerSession extends ChangeNotifier {
   RTCPeerConnection? _pc;
   RTCDataChannel? _dataChannel;
   RTCDataChannel? _fileChannel;
+  int _fileBufferedAmount = 0;
   MediaStream? _localStream;
   RTCRtpSender? _videoSender;
   StreamSubscription<Map<String, dynamic>>? _signalSub;
@@ -323,6 +324,9 @@ class PeerSession extends ChangeNotifier {
     // enabled 门控：auth 通过前保持 false，未鉴权不收文件。
     fileTransfer.enabled = _authenticated;
     fileTransfer.attachSender(_sendFileMessage);
+    channel.onBufferedAmountChange = (currentAmount, changedAmount) {
+      _fileBufferedAmount = currentAmount;
+    };
     channel.onMessage = (message) {
       unawaited(fileTransfer.handleMessage(message));
     };
