@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io' show Platform;
 import 'dart:ui' show ImageFilter;
 
@@ -6,6 +7,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'services/device_identity.dart';
 import 'services/diary_log.dart';
@@ -27,7 +29,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.1.3';
+const kAppVersion = '0.1.4';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -418,6 +420,37 @@ class _StatusPill extends StatelessWidget {
   }
 }
 
+/// 已保存设备（UU 远程式设备列表）：一键连接用，密码只存本机。
+class _SavedDevice {
+  const _SavedDevice({required this.id, required this.password, this.name = ''});
+
+  final String id;
+  final String password;
+  final String name;
+
+  String get displayName => name.isNotEmpty ? name : '设备 $formattedId';
+  String get formattedId => id.length == 9
+      ? '${id.substring(0, 3)} ${id.substring(3, 6)} ${id.substring(6)}'
+      : id;
+
+  String encode() => jsonEncode({'id': id, 'password': password, 'name': name});
+
+  static _SavedDevice? decode(String raw) {
+    try {
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final id = '${map['id'] ?? ''}';
+      if (id.isEmpty) return null;
+      return _SavedDevice(
+        id: id,
+        password: '${map['password'] ?? ''}',
+        name: '${map['name'] ?? ''}',
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -438,6 +471,7 @@ class _HomePageState extends State<HomePage> {
   final _diaryRepoController = TextEditingController(text: DiaryLog.defaultRepo);
   final _diaryTokenController = TextEditingController();
   QualityPreset _qualityPreset = QualitySettings.defaultPreset;
+  List<_SavedDevice> _savedDevices = const [];
 
   bool get _isIOS => !kIsWeb && Platform.isIOS;
 
@@ -452,6 +486,11 @@ class _HomePageState extends State<HomePage> {
     final qualityPreset = await QualitySettings.load();
     final diary = await DiaryLog.instance.settings();
     _diaryEnabled = diary.enabled;
+    final prefs = await SharedPreferences.getInstance();
+    _savedDevices = (prefs.getStringList('saved_devices') ?? const [])
+        .map(_SavedDevice.decode)
+        .whereType<_SavedDevice>()
+        .toList();
     _diaryRepoController.text = diary.repo;
     _diaryTokenController.text = diary.token;
     if (!mounted) return;
@@ -559,6 +598,38 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _persistSavedDevices() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      'saved_devices',
+      _savedDevices.map((d) => d.encode()).toList(),
+    );
+  }
+
+  Future<void> _saveDevice(String id, String password) async {
+    if (id.isEmpty) return;
+    final next = [
+      _SavedDevice(id: id, password: password),
+      ..._savedDevices.where((d) => d.id != id),
+    ];
+    if (mounted) setState(() => _savedDevices = next);
+    await _persistSavedDevices();
+  }
+
+  Future<void> _removeDevice(_SavedDevice device) async {
+    setState(
+      () => _savedDevices =
+          _savedDevices.where((d) => d.id != device.id).toList(),
+    );
+    await _persistSavedDevices();
+  }
+
+  Future<void> _connectSaved(_SavedDevice device) async {
+    _remoteIdController.text = device.id;
+    _remotePasswordController.text = device.password;
+    await _connect();
+  }
+
   Future<void> _connect() async {
     final session = await _ensureSession();
     await session.connectTo(
@@ -572,6 +643,11 @@ class _HomePageState extends State<HomePage> {
       setState(() {});
       return;
     }
+    await _saveDevice(
+      _remoteIdController.text.trim(),
+      _remotePasswordController.text,
+    );
+    if (!mounted) return;
     Navigator.push(
       context,
       MaterialPageRoute(builder: (_) => RemotePage(session: session)),
@@ -718,6 +794,69 @@ class _HomePageState extends State<HomePage> {
                                       : Colors.white.withValues(alpha: 0.60),
                                 ),
                               ),
+                            ],
+                          ),
+                        ),
+                        SizedBox(height: cardGap),
+                        _GlassCard(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Row(
+                                children: [
+                                  Icon(Icons.devices_rounded, color: _teal),
+                                  SizedBox(width: 10),
+                                  Text(
+                                    '我的设备',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 19,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 14),
+                              _DeviceRow(
+                                name: '本机',
+                                subtitle: identity.formattedId,
+                                dotColor: _session == null
+                                    ? Colors.grey
+                                    : switch (_session!.signalingState) {
+                                        SignalingConnectionState.connected =>
+                                          _teal,
+                                        SignalingConnectionState.reconnecting =>
+                                          Colors.amber,
+                                        SignalingConnectionState.disconnected =>
+                                          Colors.redAccent,
+                                      },
+                                statusText: _session == null
+                                    ? '启动中'
+                                    : _session!.signalingStatusText,
+                              ),
+                              if (_savedDevices.isEmpty)
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 12),
+                                  child: Text(
+                                    '连接过的设备会出现在这里，下次一键连接。',
+                                    style: TextStyle(
+                                      color:
+                                          Colors.white.withValues(alpha: 0.6),
+                                    ),
+                                  ),
+                                )
+                              else
+                                for (final device in _savedDevices) ...[
+                                  const Divider(color: Colors.white24),
+                                  _DeviceRow(
+                                    name: device.displayName,
+                                    subtitle: device.formattedId,
+                                    dotColor: Colors.grey,
+                                    statusText: '状态未知，连接时检测',
+                                    onConnect: () => _connectSaved(device),
+                                    onRemove: () => _removeDevice(device),
+                                  ),
+                                ],
                             ],
                           ),
                         ),
@@ -961,6 +1100,99 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
+/// 设备列表一行：图标 + 名称/设备号 + 在线状态点 + 一键连接。
+class _DeviceRow extends StatelessWidget {
+  const _DeviceRow({
+    required this.name,
+    required this.subtitle,
+    required this.dotColor,
+    required this.statusText,
+    this.onConnect,
+    this.onRemove,
+  });
+
+  final String name;
+  final String subtitle;
+  final Color dotColor;
+  final String statusText;
+  final VoidCallback? onConnect;
+  final VoidCallback? onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Container(
+          width: 46,
+          height: 46,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(14),
+            color: Colors.white.withValues(alpha: 0.10),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
+          ),
+          child: const Icon(Icons.monitor_rounded, color: Colors.white),
+        ),
+        const SizedBox(width: 14),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                name,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: dotColor,
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Flexible(
+                    child: Text(
+                      '$subtitle · $statusText',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.62),
+                        fontSize: 13,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (onConnect != null) ...[
+          const SizedBox(width: 10),
+          _GlassButton(
+            label: '连接',
+            icon: Icons.link_rounded,
+            primary: true,
+            onPressed: onConnect,
+          ),
+        ],
+        if (onRemove != null)
+          IconButton(
+            tooltip: '删除设备',
+            icon: const Icon(Icons.delete_outline_rounded),
+            color: Colors.white70,
+            onPressed: onRemove,
+          ),
+      ],
+    );
+  }
+}
+
 class RemotePage extends StatefulWidget {
   const RemotePage({super.key, required this.session});
 
@@ -996,6 +1228,29 @@ class _RemotePageState extends State<RemotePage> {
 
   void _sendKey(String key) {
     session.sendInput({'kind': 'key', 'type': 'press', 'key': key});
+  }
+
+  void _sendMouseButton(String button) {
+    // 工具栏虚拟鼠标键：在最近一次指针位置单击。
+    final size = MediaQuery.sizeOf(context);
+    session.sendInput({
+      'kind': 'mouse',
+      'type': 'click',
+      'x': size.width == 0 ? 0.5 : _lastPointerPos.dx / size.width,
+      'y': size.height == 0 ? 0.5 : _lastPointerPos.dy / size.height,
+      'button': button,
+    });
+  }
+
+  void _sendWheel(double deltaY) {
+    session.sendInput({
+      'kind': 'mouse',
+      'type': 'wheel',
+      'x': 0.5,
+      'y': 0.5,
+      'deltaY': deltaY,
+      'deltaX': 0,
+    });
   }
 
   @override
@@ -1154,6 +1409,57 @@ class _RemotePageState extends State<RemotePage> {
               ),
             ),
           ),
+          if (!_showKeyboard)
+            Positioned(
+              left: 16,
+              right: 16,
+              bottom: 16,
+              child: SafeArea(
+                child: Center(
+                  child: _GlassCard(
+                    radius: 999,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        _GlassButton(
+                          label: '左键',
+                          icon: Icons.mouse_rounded,
+                          onPressed: () => _sendMouseButton('left'),
+                        ),
+                        _GlassButton(
+                          label: '右键',
+                          icon: Icons.mouse_outlined,
+                          onPressed: () => _sendMouseButton('right'),
+                        ),
+                        _GlassButton(
+                          label: '滚轮上',
+                          icon: Icons.keyboard_arrow_up_rounded,
+                          onPressed: () => _sendWheel(3),
+                        ),
+                        _GlassButton(
+                          label: '滚轮下',
+                          icon: Icons.keyboard_arrow_down_rounded,
+                          onPressed: () => _sendWheel(-3),
+                        ),
+                        _GlassButton(
+                          label: '键盘',
+                          icon: Icons.keyboard_rounded,
+                          primary: true,
+                          onPressed: () =>
+                              setState(() => _showKeyboard = true),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (_showKeyboard)
             Positioned(
               left: 16,
@@ -1200,6 +1506,11 @@ class _RemotePageState extends State<RemotePage> {
                             'ArrowUp',
                             'ArrowDown',
                             'ArrowRight',
+                            'Delete',
+                            'Home',
+                            'End',
+                            'PageUp',
+                            'PageDown',
                           ])
                             _GlassButton(
                               label: key,
