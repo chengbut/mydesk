@@ -94,6 +94,9 @@ class PeerSession extends ChangeNotifier {
   bool _authenticated = false;
   bool _disposed = false;
   String _challenge = '';
+  bool _remoteDescriptionSet = false;
+  final List<RTCIceCandidate> _pendingIce = [];
+  Timer? _connectTimer;
   int _lastFileProgressPercent = -1;
 
   bool get isDesktop =>
@@ -258,6 +261,14 @@ class PeerSession extends ChangeNotifier {
     final offer = await _pc!.createOffer();
     await _pc!.setLocalDescription(offer);
     signaling.send(_remoteId, {'kind': 'offer', 'sdp': offer.toMap()});
+    _connectTimer?.cancel();
+    _connectTimer = Timer(const Duration(seconds: 25), () {
+      if (!_authenticated && state != SessionState.connected) {
+        DiaryLog.instance.add('连接超时，未收到鉴权/画面');
+        DiaryLog.instance.autoUpload('连接超时');
+        _setState(SessionState.failed, '连接超时：对方未响应或 P2P 未打通');
+      }
+    });
   }
 
   Future<void> _onSignal(Map<String, dynamic> msg) async {
@@ -284,6 +295,8 @@ class PeerSession extends ChangeNotifier {
           await _pc!.setRemoteDescription(
             RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
           );
+          _remoteDescriptionSet = true;
+          await _flushIce();
           final answer = await _pc!.createAnswer();
           await _pc!.setLocalDescription(answer);
           signaling.send(_remoteId, {'kind': 'answer', 'sdp': answer.toMap()});
@@ -293,20 +306,39 @@ class PeerSession extends ChangeNotifier {
           await _pc?.setRemoteDescription(
             RTCSessionDescription(sdp['sdp'] as String, sdp['type'] as String),
           );
+          _remoteDescriptionSet = true;
+          await _flushIce();
           break;
         case 'ice':
           final c = msg['candidate'] as Map<String, dynamic>;
-          await _pc?.addCandidate(RTCIceCandidate(
+          final candidate = RTCIceCandidate(
             c['candidate'] as String?,
             c['sdpMid'] as String?,
             c['sdpMLineIndex'] as int?,
-          ));
+          );
+          if (_pc == null || !_remoteDescriptionSet) {
+            _pendingIce.add(candidate);
+            DiaryLog.instance.add('ICE排队 ${_pendingIce.length}');
+          } else {
+            await _pc!.addCandidate(candidate);
+          }
           break;
       }
     } catch (e) {
       // 通道已挂断时迟到的信令会在已关闭的 pc 上抛错，不打断本地收尾。
       if (_pc != null) _setState(SessionState.failed, '信令处理失败：$e');
     }
+  }
+
+  Future<void> _flushIce() async {
+    final pc = _pc;
+    if (pc == null) return;
+    final queued = List<RTCIceCandidate>.from(_pendingIce);
+    _pendingIce.clear();
+    for (final c in queued) {
+      try { await pc.addCandidate(c); } catch (_) {}
+    }
+    if (queued.isNotEmpty) DiaryLog.instance.add('ICE补加 ${queued.length}');
   }
 
   /// 通道守卫发送：flutter_webrtc 1.7 起通道 close 后 send 直接抛错，
@@ -429,6 +461,7 @@ class PeerSession extends ChangeNotifier {
 
   /// 密码校验通过后才开剪贴板与文件传输。
   Future<void> _onAuthenticated() async {
+    _connectTimer?.cancel();
     _authenticated = true;
     fileTransfer.enabled = true;
     if (clipboardEnabled) await clipboardSync.start();
@@ -535,6 +568,9 @@ class PeerSession extends ChangeNotifier {
 
   /// 释放本次会话的 peer 资源；信令保持在线，可继续被连/再连。
   Future<void> _teardownPeer() async {
+    _connectTimer?.cancel();
+    _remoteDescriptionSet = false;
+    _pendingIce.clear();
     clipboardSync.stop();
     fileTransfer.enabled = false;
     fileTransfer.dispose();
