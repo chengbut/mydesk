@@ -506,7 +506,7 @@ class PeerSession extends ChangeNotifier {
       final encoding = encodings.first;
       encoding.maxBitrate = preset.maxBitrateBps;
       encoding.minBitrate = preset.minBitrateBps;
-      encoding.maxFramerate = preset.frameRate.toDouble();
+      encoding.maxFramerate = preset.frameRate;
       await sender.setParameters(parameters);
     } catch (_) {
       return;
