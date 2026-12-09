@@ -14,8 +14,16 @@ import 'services/signaling.dart';
 
 void main() => runApp(const MyDeskApp());
 
-/// 与 pubspec.yaml version 同步，每版递增。
-const kAppVersion = '0.1.1';
+/// TV 版构建标记：CI android-tv job 以 --dart-define=TV=true 构建。
+const kIsTvBuild = bool.fromEnvironment('TV');
+
+/// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
+const kAppVersion = '0.1.2';
+
+/// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
+/// 遥控焦点在大屏上更易看清。
+bool _isWide(BuildContext context) =>
+    kIsTvBuild || MediaQuery.sizeOf(context).width > 900;
 
 const _teal = Color(0xFF2DD4BF);
 const _blue = Color(0xFF2563EB);
@@ -35,7 +43,13 @@ class MyDeskApp extends StatelessWidget {
           brightness: Brightness.dark,
         ),
         scaffoldBackgroundColor: _deep,
+        focusColor: _teal.withValues(alpha: 0.35),
         useMaterial3: true,
+      ),
+      // 遥控方向键/键盘按阅读顺序在可聚焦控件间移动。
+      builder: (context, child) => FocusTraversalGroup(
+        policy: ReadingOrderTraversalPolicy(),
+        child: child ?? const SizedBox.shrink(),
       ),
       home: const HomePage(),
     );
@@ -194,26 +208,37 @@ class _GlassCard extends StatelessWidget {
   }
 }
 
-class _GlassButton extends StatelessWidget {
+/// 玻璃按钮：遥控/键盘焦点时描边加粗变青、阴影加强，TV 大屏上一眼可见。
+class _GlassButton extends StatefulWidget {
   const _GlassButton({
     required this.label,
     required this.icon,
     required this.onPressed,
     this.primary = false,
+    this.autofocus = false,
   });
 
   final String label;
   final IconData icon;
   final VoidCallback? onPressed;
   final bool primary;
+  final bool autofocus;
+
+  @override
+  State<_GlassButton> createState() => _GlassButtonState();
+}
+
+class _GlassButtonState extends State<_GlassButton> {
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
+    final wide = _isWide(context);
     final radius = BorderRadius.circular(18);
     return Container(
       decoration: BoxDecoration(
         borderRadius: radius,
-        gradient: primary
+        gradient: widget.primary
             ? const LinearGradient(
                 begin: Alignment.topLeft,
                 end: Alignment.bottomRight,
@@ -226,13 +251,16 @@ class _GlassButton extends StatelessWidget {
                 ],
               ),
         border: Border.all(
-          color: Colors.white.withValues(alpha: primary ? 0.45 : 0.25),
+          color: _focused
+              ? _teal
+              : Colors.white.withValues(alpha: widget.primary ? 0.45 : 0.25),
+          width: _focused ? 2.4 : 1,
         ),
-        boxShadow: primary
+        boxShadow: _focused || widget.primary
             ? [
                 BoxShadow(
-                  color: _teal.withValues(alpha: 0.35),
-                  blurRadius: 24,
+                  color: _teal.withValues(alpha: _focused ? 0.55 : 0.35),
+                  blurRadius: _focused ? 32 : 24,
                   offset: const Offset(0, 10),
                 ),
               ]
@@ -241,21 +269,29 @@ class _GlassButton extends StatelessWidget {
       child: Material(
         color: Colors.transparent,
         child: InkWell(
-          onTap: onPressed,
+          onTap: widget.onPressed,
+          autofocus: widget.autofocus,
+          canRequestFocus: widget.onPressed != null,
+          focusColor: _teal.withValues(alpha: 0.30),
+          hoverColor: _teal.withValues(alpha: 0.18),
+          onFocusChange: (focused) => setState(() => _focused = focused),
           borderRadius: radius,
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+            padding: EdgeInsets.symmetric(
+              horizontal: wide ? 24 : 18,
+              vertical: wide ? 18 : 14,
+            ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(icon, size: 20, color: Colors.white),
-                const SizedBox(width: 8),
+                Icon(widget.icon, size: wide ? 24 : 20, color: Colors.white),
+                SizedBox(width: wide ? 10 : 8),
                 Text(
-                  label,
-                  style: const TextStyle(
+                  widget.label,
+                  style: TextStyle(
                     color: Colors.white,
-                    fontSize: 16,
+                    fontSize: wide ? 19 : 16,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
@@ -291,6 +327,7 @@ class _GlassField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final wide = _isWide(context);
     final radius = BorderRadius.circular(18);
     OutlineInputBorder border(Color color, [double width = 1]) {
       return OutlineInputBorder(
@@ -304,7 +341,7 @@ class _GlassField extends StatelessWidget {
       obscureText: obscure,
       keyboardType: keyboardType,
       onSubmitted: onSubmitted,
-      style: const TextStyle(color: Colors.white, fontSize: 16),
+      style: TextStyle(color: Colors.white, fontSize: wide ? 19 : 16),
       cursorColor: _teal,
       decoration: InputDecoration(
         labelText: label,
@@ -316,8 +353,10 @@ class _GlassField extends StatelessWidget {
         prefixIcon: Icon(icon, color: _teal.withValues(alpha: 0.9)),
         filled: true,
         fillColor: Colors.white.withValues(alpha: 0.08),
-        contentPadding:
-            const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+        contentPadding: EdgeInsets.symmetric(
+          horizontal: wide ? 22 : 18,
+          vertical: wide ? 22 : 18,
+        ),
         border: border(Colors.white.withValues(alpha: 0.18)),
         enabledBorder: border(Colors.white.withValues(alpha: 0.18)),
         focusedBorder: border(_teal.withValues(alpha: 0.85), 1.6),
@@ -358,6 +397,7 @@ class _StatusPill extends StatelessWidget {
                 text,
                 style: TextStyle(
                   color: Colors.white.withValues(alpha: 0.88),
+                  fontSize: _isWide(context) ? 17 : 14,
                   fontWeight: FontWeight.w500,
                 ),
               ),
@@ -524,6 +564,8 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final identity = _identity;
+    final wide = _isWide(context);
+    final cardGap = wide ? 28.0 : 20.0;
     return Scaffold(
       body: _GlassBackground(
         child: SafeArea(
@@ -533,9 +575,14 @@ class _HomePageState extends State<HomePage> {
                 )
               : Center(
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 580),
+                    constraints: BoxConstraints(maxWidth: wide ? 860 : 580),
                     child: ListView(
-                      padding: const EdgeInsets.fromLTRB(20, 24, 20, 32),
+                      padding: EdgeInsets.fromLTRB(
+                        wide ? 40 : 20,
+                        wide ? 36 : 24,
+                        wide ? 40 : 20,
+                        wide ? 44 : 32,
+                      ),
                       children: [
                         Row(
                           children: [
@@ -571,11 +618,11 @@ class _HomePageState extends State<HomePage> {
                             Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                const Text(
+                                Text(
                                   'mydesk',
                                   style: TextStyle(
                                     color: Colors.white,
-                                    fontSize: 30,
+                                    fontSize: wide ? 38 : 30,
                                     fontWeight: FontWeight.bold,
                                     letterSpacing: 0.5,
                                   ),
@@ -585,7 +632,7 @@ class _HomePageState extends State<HomePage> {
                                   style: TextStyle(
                                     color:
                                         Colors.white.withValues(alpha: 0.65),
-                                    fontSize: 14,
+                                    fontSize: wide ? 17 : 14,
                                   ),
                                 ),
                               ],
@@ -607,12 +654,12 @@ class _HomePageState extends State<HomePage> {
                               SelectableText(
                                 identity.formattedId,
                                 textAlign: TextAlign.center,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   color: Colors.white,
-                                  fontSize: 46,
+                                  fontSize: wide ? 58 : 46,
                                   fontWeight: FontWeight.bold,
                                   letterSpacing: 2,
-                                  shadows: [
+                                  shadows: const [
                                     Shadow(
                                       color: Color(0x662DD4BF),
                                       blurRadius: 24,
@@ -628,6 +675,7 @@ class _HomePageState extends State<HomePage> {
                                 children: [
                                   _GlassButton(
                                     label: '复制设备号',
+                                    autofocus: wide,
                                     icon: Icons.copy_rounded,
                                     onPressed: () => Clipboard.setData(
                                       ClipboardData(text: identity.deviceId),
@@ -656,7 +704,7 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
-                        const SizedBox(height: 20),
+                        SizedBox(height: cardGap),
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -675,7 +723,7 @@ class _HomePageState extends State<HomePage> {
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 20),
+                              SizedBox(height: cardGap),
                               _GlassField(
                                 controller: _remoteIdController,
                                 label: '对方设备号',
@@ -698,7 +746,7 @@ class _HomePageState extends State<HomePage> {
                                     '默认已填台式机信令地址 ws://192.168.31.122:8080',
                                 icon: Icons.hub_outlined,
                               ),
-                              const SizedBox(height: 20),
+                              SizedBox(height: cardGap),
                               SizedBox(
                                 height: 56,
                                 child: _GlassButton(
@@ -711,7 +759,7 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
-                        const SizedBox(height: 20),
+                        SizedBox(height: cardGap),
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -798,7 +846,7 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
-                        const SizedBox(height: 20),
+                        SizedBox(height: cardGap),
                         if (_session != null)
                           AnimatedBuilder(
                             animation: _session!,
