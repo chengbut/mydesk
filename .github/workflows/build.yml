@@ -72,11 +72,11 @@ jobs:
         run: |
           mkdir -p Payload
           cp -r build/ios-derived/Build/Products/Release-iphoneos/Runner.app Payload/
-          zip -r mydesk-0.1.1-ios-unsigned.ipa Payload
+          zip -r mydesk-0.1.2-ios-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: mydesk-ios-unsigned-ipa
-          path: mydesk-0.1.1-ios-unsigned.ipa
+          path: mydesk-0.1.2-ios-unsigned.ipa
 
   android:
     runs-on: ubuntu-latest
@@ -96,3 +96,26 @@ jobs:
         with:
           name: mydesk-android-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+
+  android-tv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Generate platform folders
+        run: |
+          cp -r lib /tmp/mydesk-lib && cp pubspec.yaml /tmp/mydesk-pubspec.yaml
+          flutter create --platforms=android --project-name mydesk --org com.mydesk .
+          rm -rf lib && cp -r /tmp/mydesk-lib lib && cp /tmp/mydesk-pubspec.yaml pubspec.yaml
+      - name: Inject Android TV (Leanback) support
+        run: python3 native/android-tv/inject_tv.py
+      - run: flutter pub get
+      - run: flutter build apk --release --dart-define=TV=true
+      - name: Name TV apk
+        run: cp build/app/outputs/flutter-apk/app-release.apk mydesk-0.1.2-tv-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mydesk-android-tv-apk
+          path: mydesk-0.1.2-tv-android.apk
