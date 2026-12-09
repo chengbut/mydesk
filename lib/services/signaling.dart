@@ -4,6 +4,8 @@ import 'dart:math' show min;
 
 import 'package:web_socket_channel/web_socket_channel.dart';
 
+import 'diary_log.dart';
+
 /// 信令连接状态，供 UI 订阅展示。
 enum SignalingConnectionState {
   /// 未连接：尚未调用 connect，或已主动 close（不再自动重连）。
@@ -85,6 +87,8 @@ class WebSocketSignaling implements SignalingClient {
   bool _connecting = false;
   int _generation = 0;
   int _reconnectAttempt = 0;
+  int _urlIndex = 0;
+  Timer? _registerTimer;
   Timer? _reconnectTimer;
   Timer? _heartbeatTimer;
 
@@ -143,7 +147,11 @@ class WebSocketSignaling implements SignalingClient {
     _connecting = true;
     final generation = ++_generation;
     try {
-      final channel = WebSocketChannel.connect(Uri.parse(url));
+      final candidates = url.split(RegExp(r'[,;]')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+      final target = candidates[_urlIndex % candidates.length];
+      _urlIndex++;
+      DiaryLog.instance.add('信令尝试 $target 设备=$_deviceId');
+      final channel = WebSocketChannel.connect(Uri.parse(target));
       _channel = channel;
       // 先订阅再 register，避免注册后对方立刻发来的信令丢失；
       // 握手期出错也走统一的断线处理。
@@ -152,12 +160,15 @@ class WebSocketSignaling implements SignalingClient {
         onError: (Object _, StackTrace __) => _handleDrop(generation),
         onDone: () => _handleDrop(generation),
       );
-      await channel.ready;
+      await channel.ready.timeout(const Duration(seconds: 6));
       if (_closed || generation != _generation) return;
       _sendRegister();
-      _reconnectAttempt = 0;
-      _setState(SignalingConnectionState.connected);
-      _startHeartbeat(generation);
+      // 必须等服务器 registered 确认才算上线；旧服务器无确认则超时换下一地址。
+      _registerTimer?.cancel();
+      _registerTimer = Timer(const Duration(seconds: 5), () {
+        DiaryLog.instance.add('信令注册无确认，换地址重连');
+        _handleDrop(generation);
+      });
     } catch (_) {
       // 首次失败与重连失败统一在此排下一次退避重连，不向上抛。
       _handleDrop(generation);
@@ -170,7 +181,18 @@ class WebSocketSignaling implements SignalingClient {
     if (generation != _generation || raw is! String) return;
     try {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      if (decoded['type'] == 'signal') {
+      if (decoded['type'] == 'registered') {
+        _registerTimer?.cancel();
+        _reconnectAttempt = 0;
+        _setState(SignalingConnectionState.connected);
+        _startHeartbeat(generation);
+        DiaryLog.instance.add('信令注册成功 设备=$_deviceId');
+      } else if (decoded['type'] == 'error') {
+        DiaryLog.instance.add('信令错误 ${decoded['code']} 对方=${decoded['to']}');
+        if (!_controller.isClosed) {
+          _controller.add({'kind': 'peer_offline', 'from': decoded['to']});
+        }
+      } else if (decoded['type'] == 'signal') {
         final data = decoded['data'];
         if (data is Map) {
           final message = data.cast<String, dynamic>();
@@ -189,6 +211,7 @@ class WebSocketSignaling implements SignalingClient {
   void _handleDrop(int generation) {
     if (_closed || generation != _generation) return;
     _generation++;
+    _registerTimer?.cancel();
     _stopHeartbeat();
     final subscription = _subscription;
     _subscription = null;

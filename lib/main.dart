@@ -8,17 +8,26 @@ import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'services/device_identity.dart';
+import 'services/diary_log.dart';
 import 'services/peer_session.dart';
 import 'services/quality_settings.dart';
 import 'services/signaling.dart';
 
-void main() => runApp(const MyDeskApp());
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await DiaryLog.instance.init(kAppVersion);
+  FlutterError.onError = (d) {
+    DiaryLog.instance.add('Flutter错误 ${d.exception}');
+    DiaryLog.instance.autoUpload('Flutter错误');
+  };
+  runApp(const MyDeskApp());
+}
 
 /// TV 版构建标记：CI android-tv job 以 --dart-define=TV=true 构建。
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.1.2';
+const kAppVersion = '0.1.3';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -422,8 +431,12 @@ class _HomePageState extends State<HomePage> {
   final _remoteIdController = TextEditingController();
   final _remotePasswordController = TextEditingController();
   final _signalingController =
-      TextEditingController(text: 'ws://192.168.31.122:8080');
+      TextEditingController(text: 'ws://192.168.31.123:8080,ws://192.168.31.122:8080');
   String? _onlineError;
+  bool _diaryEnabled = false;
+  String _diaryStatus = '';
+  final _diaryRepoController = TextEditingController(text: DiaryLog.defaultRepo);
+  final _diaryTokenController = TextEditingController();
   QualityPreset _qualityPreset = QualitySettings.defaultPreset;
 
   bool get _isIOS => !kIsWeb && Platform.isIOS;
@@ -437,6 +450,10 @@ class _HomePageState extends State<HomePage> {
   Future<void> _bootstrap() async {
     final identity = await DeviceIdentity.load();
     final qualityPreset = await QualitySettings.load();
+    final diary = await DiaryLog.instance.settings();
+    _diaryEnabled = diary.enabled;
+    _diaryRepoController.text = diary.repo;
+    _diaryTokenController.text = diary.token;
     if (!mounted) return;
     setState(() {
       _identity = identity;
@@ -743,7 +760,7 @@ class _HomePageState extends State<HomePage> {
                                 controller: _signalingController,
                                 label: '信令服务器（高级）',
                                 helper:
-                                    '默认已填台式机信令地址 ws://192.168.31.122:8080',
+                                    '自动依次尝试台式机信令地址（.123/.122）',
                                 icon: Icons.hub_outlined,
                               ),
                               SizedBox(height: cardGap),
@@ -843,6 +860,32 @@ class _HomePageState extends State<HomePage> {
                                     ),
                                 ],
                               ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        _GlassCard(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Text('日志自动上报', style: TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold)),
+                              SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('失败自动上报到私有仓 issue', style: TextStyle(color: Colors.white)),
+                                value: _diaryEnabled,
+                                activeThumbColor: _teal,
+                                onChanged: (v) async { setState(() => _diaryEnabled = v); await DiaryLog.instance.saveSettings(enabled: v, repo: _diaryRepoController.text, token: _diaryTokenController.text); },
+                              ),
+                              _GlassField(controller: _diaryRepoController, label: '上报仓库', hint: 'owner/repo', icon: Icons.folder_outlined),
+                              const SizedBox(height: 12),
+                              _GlassField(controller: _diaryTokenController, label: '上报令牌（只存本机，不内置）', icon: Icons.key_outlined, obscure: true),
+                              const SizedBox(height: 12),
+                              _GlassButton(label: '保存并立即上报日志', icon: Icons.upload_rounded, onPressed: () async {
+                                await DiaryLog.instance.saveSettings(enabled: _diaryEnabled, repo: _diaryRepoController.text, token: _diaryTokenController.text);
+                                final r = await DiaryLog.instance.upload('手动上报');
+                                if (mounted) setState(() => _diaryStatus = r);
+                              }),
+                              if (_diaryStatus.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 10), child: Text(_diaryStatus, style: const TextStyle(color: Colors.white70))),
                             ],
                           ),
                         ),

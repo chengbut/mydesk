@@ -108,15 +108,22 @@ def handle_message(client, text):
         client.device_id = str(msg["deviceId"])
         with peers_lock:
             peers[client.device_id] = client
+        print(f"register {client.device_id} peers={list(peers)}", flush=True)
+        try: client.send_text(json.dumps({"type":"registered","deviceId":client.device_id}))
+        except Exception: pass
         return
     if msg.get("type") == "signal" and msg.get("to"):
         with peers_lock:
             target = peers.get(str(msg["to"]))
+        print(f"signal {msg.get('from')} -> {msg.get('to')} kind={(msg.get('data') or {}).get('kind')} found={target is not None}", flush=True)
         if target is not None and target.alive:
             try:
                 target.send_text(json.dumps(msg))
             except Exception:
                 pass
+        else:
+            try: client.send_text(json.dumps({"type":"error","code":"peer_offline","to":str(msg.get("to"))}))
+            except Exception: pass
 
 
 def serve_client(conn):

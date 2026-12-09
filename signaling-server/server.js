@@ -18,13 +18,15 @@ wss.on('connection', (ws) => {
     if (msg.type === 'register' && msg.deviceId) {
       myId = String(msg.deviceId);
       peers.set(myId, ws);
+      console.log('register',myId,[...peers.keys()]);
+      ws.send(JSON.stringify({type:'registered',deviceId:myId}));
       return;
     }
     if (msg.type === 'signal' && msg.to) {
       const target = peers.get(String(msg.to));
-      if (target && target.readyState === target.OPEN) {
-        target.send(JSON.stringify(msg));
-      }
+      console.log('signal',msg.from,'->',msg.to,msg.data&&msg.data.kind,'found',!!target);
+      if (target && target.readyState === target.OPEN) target.send(JSON.stringify(msg));
+      else ws.send(JSON.stringify({type:'error',code:'peer_offline',to:String(msg.to)}));
     }
   });
   ws.on('close', () => {

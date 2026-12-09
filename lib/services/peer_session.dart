@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
 import 'clipboard_sync.dart';
+import 'diary_log.dart';
 import 'device_identity.dart';
 import 'file_transfer.dart';
 import 'input_injector.dart';
@@ -139,6 +140,7 @@ class PeerSession extends ChangeNotifier {
     // 先订阅再 connect：状态流订阅即回放当前状态，不会错过中间变化。
     _signalingStateSub = signaling.connectionStates.listen((s) {
       signalingState = s;
+      DiaryLog.instance.add('信令状态 $s');
       // 空闲时状态文案跟随信令真实状态；会话进行中不覆盖会话状态，
       // 信令状态由 UI 单独显示（signalingStatusText）。
       if (state == SessionState.idle) {
@@ -199,6 +201,8 @@ class PeerSession extends ChangeNotifier {
     };
     pc.onConnectionState = (s) {
       if (s == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
+        DiaryLog.instance.add('WebRTC连接失败');
+        DiaryLog.instance.autoUpload('WebRTC失败');
         _setState(SessionState.failed, 'P2P 连接失败，可能需要 TURN 中继');
       } else if (s == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         // 协商完成后编码参数才稳定，再补设一次（共享前设的可能被拒）。
@@ -234,6 +238,7 @@ class PeerSession extends ChangeNotifier {
     _authenticated = false;
     _remoteId = remoteId.replaceAll(' ', '');
     _remotePassword = password;
+    DiaryLog.instance.add('发起连接 对方=$_remoteId');
     _setState(SessionState.connecting, '正在连接 $_remoteId …');
     _pc = await _createPeer();
     _dataChannel = await _pc!.createDataChannel(
@@ -259,7 +264,12 @@ class PeerSession extends ChangeNotifier {
     final kind = msg['kind'] as String?;
     final from = msg['from'] as String? ?? '';
     try {
+      DiaryLog.instance.add('收到信令 $kind from=$from');
       switch (kind) {
+        case 'peer_offline':
+          _setState(SessionState.failed, '对方不在线（未注册到信令服务器）');
+          DiaryLog.instance.autoUpload('对方不在线');
+          break;
         case 'offer':
           // 被控端收到连接请求；主控端收到被控端共享画面后的重协商 offer。
           if (_pc == null) {
