@@ -18,6 +18,9 @@ jobs:
           cp -r lib /tmp/mydesk-lib && cp pubspec.yaml /tmp/mydesk-pubspec.yaml
           flutter create --platforms=windows --project-name mydesk --org com.mydesk .
           rm -rf lib && cp -r /tmp/mydesk-lib lib && cp /tmp/mydesk-pubspec.yaml pubspec.yaml
+      - name: Inject Windows input plugin
+        shell: bash
+        run: python native/windows/inject.py
       - run: flutter pub get
       - run: flutter build windows --release
       - uses: actions/upload-artifact@v4
@@ -66,11 +69,11 @@ jobs:
         run: |
           mkdir -p Payload
           cp -r build/ios/iphoneos/Runner.app Payload/
-          zip -r mydesk-ios-unsigned.ipa Payload
+          zip -r mydesk-0.1.1-ios-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: mydesk-ios-unsigned-ipa
-          path: mydesk-ios-unsigned.ipa
+          path: mydesk-0.1.1-ios-unsigned.ipa
 
   android:
     runs-on: ubuntu-latest
