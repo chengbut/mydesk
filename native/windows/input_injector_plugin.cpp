@@ -241,7 +241,7 @@ WORD VirtualKeyForName(const std::string& raw_name) {
       return static_cast<WORD>(c);
     }
     if (c == ' ') {
-      return VK_SPACE;
+      return static_cast<WORD>(VK_SPACE);
     }
     SHORT scan = ::VkKeyScanW(static_cast<WCHAR>(c));
     if (scan != -1) {
@@ -267,26 +267,26 @@ WORD VirtualKeyForName(const std::string& raw_name) {
   }
 
   static const std::unordered_map<std::string, WORD> kNamedKeys = {
-      {"enter", VK_RETURN},     {"return", VK_RETURN},
-      {"escape", VK_ESCAPE},    {"esc", VK_ESCAPE},
-      {"backspace", VK_BACK},   {"tab", VK_TAB},
-      {"space", VK_SPACE},      {"shift", VK_SHIFT},
-      {"shiftleft", VK_LSHIFT}, {"shiftright", VK_RSHIFT},
-      {"control", VK_CONTROL},  {"ctrl", VK_CONTROL},
-      {"controlleft", VK_LCONTROL}, {"controlright", VK_RCONTROL},
-      {"alt", VK_MENU},         {"altleft", VK_LMENU},
-      {"altright", VK_RMENU},   {"meta", VK_LWIN},
-      {"win", VK_LWIN},         {"super", VK_LWIN},
-      {"capslock", VK_CAPITAL}, {"insert", VK_INSERT},
-      {"delete", VK_DELETE},    {"del", VK_DELETE},
-      {"home", VK_HOME},        {"end", VK_END},
-      {"pageup", VK_PRIOR},     {"pagedown", VK_NEXT},
-      {"arrowleft", VK_LEFT},   {"left", VK_LEFT},
-      {"arrowright", VK_RIGHT}, {"right", VK_RIGHT},
-      {"arrowup", VK_UP},       {"up", VK_UP},
-      {"arrowdown", VK_DOWN},   {"down", VK_DOWN},
-      {"numlock", VK_NUMLOCK},  {"printscreen", VK_SNAPSHOT},
-      {"pause", VK_PAUSE},      {"contextmenu", VK_APPS},
+      {"enter", static_cast<WORD>(VK_RETURN)},     {"return", static_cast<WORD>(VK_RETURN)},
+      {"escape", static_cast<WORD>(VK_ESCAPE)},    {"esc", static_cast<WORD>(VK_ESCAPE)},
+      {"backspace", static_cast<WORD>(VK_BACK)},   {"tab", static_cast<WORD>(VK_TAB)},
+      {"space", static_cast<WORD>(VK_SPACE)},      {"shift", static_cast<WORD>(VK_SHIFT)},
+      {"shiftleft", static_cast<WORD>(VK_LSHIFT)}, {"shiftright", static_cast<WORD>(VK_RSHIFT)},
+      {"control", static_cast<WORD>(VK_CONTROL)},  {"ctrl", static_cast<WORD>(VK_CONTROL)},
+      {"controlleft", static_cast<WORD>(VK_LCONTROL)}, {"controlright", static_cast<WORD>(VK_RCONTROL)},
+      {"alt", static_cast<WORD>(VK_MENU)},         {"altleft", static_cast<WORD>(VK_LMENU)},
+      {"altright", static_cast<WORD>(VK_RMENU)},   {"meta", static_cast<WORD>(VK_LWIN)},
+      {"win", static_cast<WORD>(VK_LWIN)},         {"super", static_cast<WORD>(VK_LWIN)},
+      {"capslock", static_cast<WORD>(VK_CAPITAL)}, {"insert", static_cast<WORD>(VK_INSERT)},
+      {"delete", static_cast<WORD>(VK_DELETE)},    {"del", static_cast<WORD>(VK_DELETE)},
+      {"home", static_cast<WORD>(VK_HOME)},        {"end", static_cast<WORD>(VK_END)},
+      {"pageup", static_cast<WORD>(VK_PRIOR)},     {"pagedown", static_cast<WORD>(VK_NEXT)},
+      {"arrowleft", static_cast<WORD>(VK_LEFT)},   {"left", static_cast<WORD>(VK_LEFT)},
+      {"arrowright", static_cast<WORD>(VK_RIGHT)}, {"right", static_cast<WORD>(VK_RIGHT)},
+      {"arrowup", static_cast<WORD>(VK_UP)},       {"up", static_cast<WORD>(VK_UP)},
+      {"arrowdown", static_cast<WORD>(VK_DOWN)},   {"down", static_cast<WORD>(VK_DOWN)},
+      {"numlock", static_cast<WORD>(VK_NUMLOCK)},  {"printscreen", static_cast<WORD>(VK_SNAPSHOT)},
+      {"pause", static_cast<WORD>(VK_PAUSE)},      {"contextmenu", static_cast<WORD>(VK_APPS)},
   };
   auto it = kNamedKeys.find(name);
   if (it != kNamedKeys.end()) {
