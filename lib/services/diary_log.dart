@@ -67,7 +67,8 @@ class DiaryLog {
   }) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_enabledKey, enabled);
-    await prefs.setString(_repoKey, repo.trim().isEmpty ? defaultRepo : repo.trim());
+    await prefs.setString(
+        _repoKey, repo.trim().isEmpty ? defaultRepo : repo.trim());
     await prefs.setString(_tokenKey, token.trim());
   }
 
