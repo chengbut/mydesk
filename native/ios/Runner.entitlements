@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 主 App 侧 entitlements 参考：与扩展共用同一个 App Group，
+     主 App 才能读到扩展写入的广播状态。实际启用方式见 native/ios/README.md：
+     在 Xcode 里给 Runner target 开 App Groups capability 并勾选该 group，
+     或把本文件设为 Runner 的 CODE_SIGN_ENTITLEMENTS。 -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.mydesk.mydesk</string>
+	</array>
+</dict>
+</plist>
