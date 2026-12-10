@@ -6,12 +6,17 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// 本机设备身份：9 位设备号 + 连接密码校验值，持久化在本机。
 class DeviceIdentity {
-  DeviceIdentity(this.deviceId, this._verifier);
+  DeviceIdentity(this.deviceId, this._verifier, {String signalingSecret = ''})
+      : _signalingSecret = signalingSecret;
 
   final String deviceId;
 
   /// sha256(password + deviceId) 的十六进制串，不保存明文密码。
   String? _verifier;
+
+  /// 信令注册密钥（随机生成、只存本机）：用来向信令服务器证明
+  /// “这个设备号是我的”，防止别人抢注本机设备号（见 signaling.dart）。
+  final String _signalingSecret;
 
   bool get hasPassword => _verifier != null && _verifier!.isNotEmpty;
 
@@ -29,8 +34,29 @@ class DeviceIdentity {
       }).join();
       await prefs.setString('device_id', id);
     }
-    return DeviceIdentity(id, prefs.getString('password_verifier'));
+    var secret = prefs.getString('signaling_secret');
+    if (secret == null || secret.length < 32) {
+      final rnd = Random.secure();
+      secret = List.generate(
+        32,
+        (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0'),
+      ).join();
+      await prefs.setString('signaling_secret', secret);
+    }
+    return DeviceIdentity(
+      id,
+      prefs.getString('password_verifier'),
+      signalingSecret: secret,
+    );
   }
+
+  /// 信令认领值 = sha256(信令密钥)。首次注册时发给服务器存档（TOFU），
+  /// 它是密码等价物：只应走 wss 或 Tailscale 这类加密通道发送。
+  String get signalingClaim => _hash(_signalingSecret);
+
+  /// 对服务器一次性 nonce 的应答：sha256(claim:nonce)，nonce 用过即废，
+  /// 截获应答也不能重放。
+  String signalingProof(String nonce) => _hash('$signalingClaim:$nonce');
 
   Future<void> setPassword(String password) async {
     _verifier = _hash('$password:$deviceId');
@@ -51,7 +77,8 @@ class DeviceIdentity {
   }
 
   /// 主控端：用输入的对方密码算出应答（不发送明文）。
-  static String respond(String remoteDeviceId, String password, String challenge) {
+  static String respond(
+      String remoteDeviceId, String password, String challenge) {
     final verifier = _hash('$password:$remoteDeviceId');
     return _hash('$verifier:$challenge');
   }
