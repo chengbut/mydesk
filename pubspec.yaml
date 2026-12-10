@@ -1,7 +1,7 @@
 name: mydesk
 description: mydesk - P2P remote view and control for Windows, macOS, iOS and Android.
 publish_to: 'none'
-version: 0.1.4+5
+version: 0.2.0+6
 
 environment:
   sdk: '>=3.3.0 <4.0.0'
@@ -14,6 +14,8 @@ dependencies:
   shared_preferences: ^2.5.6
   crypto: ^3.0.6
   web_socket_channel: ^3.0.3
+  path_provider: ^2.1.6
+  file_picker: ^13.6.1
 
 dev_dependencies:
   flutter_test:
