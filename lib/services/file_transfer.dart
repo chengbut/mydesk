@@ -69,8 +69,7 @@ class FileTransferProgress {
   final int transferredBytes;
   final int totalBytes;
 
-  double get fraction =>
-      totalBytes == 0 ? 1 : transferredBytes / totalBytes;
+  double get fraction => totalBytes == 0 ? 1 : transferredBytes / totalBytes;
 }
 
 class ReceivedFile {
@@ -370,8 +369,7 @@ class FileTransferService {
       case 'file_reject':
         final transfer = _outgoing[id];
         if (transfer != null && !transfer.acceptResult.isCompleted) {
-          transfer.acceptResult
-              .complete(_stringOr(data['reason'], '对端拒绝接收'));
+          transfer.acceptResult.complete(_stringOr(data['reason'], '对端拒绝接收'));
         }
         break;
       case 'file_complete':
@@ -380,9 +378,8 @@ class FileTransferService {
       case 'file_done':
         final transfer = _outgoing[id];
         if (transfer != null && !transfer.doneResult.isCompleted) {
-          transfer.doneResult.complete(data['ok'] == true
-              ? null
-              : _stringOr(data['error'], '对端校验失败'));
+          transfer.doneResult.complete(
+              data['ok'] == true ? null : _stringOr(data['error'], '对端校验失败'));
         }
         break;
       case 'file_cancel':
