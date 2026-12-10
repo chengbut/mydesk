@@ -1,3 +1,4 @@
+import ApplicationServices
 import Cocoa
 import CoreGraphics
 import FlutterMacOS
