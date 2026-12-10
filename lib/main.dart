@@ -1,7 +1,9 @@
+import 'dart:async' show unawaited;
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io' show File, Platform;
 import 'dart:ui' show ImageFilter;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -9,11 +11,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'services/app_settings.dart';
+import 'services/connection_history.dart';
 import 'services/device_identity.dart';
 import 'services/diary_log.dart';
 import 'services/peer_session.dart';
 import 'services/quality_settings.dart';
 import 'services/signaling.dart';
+import 'services/update_check.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -29,7 +34,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.1.4';
+const kAppVersion = '0.2.0';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -422,7 +427,8 @@ class _StatusPill extends StatelessWidget {
 
 /// 已保存设备（UU 远程式设备列表）：一键连接用，密码只存本机。
 class _SavedDevice {
-  const _SavedDevice({required this.id, required this.password, this.name = ''});
+  const _SavedDevice(
+      {required this.id, required this.password, this.name = ''});
 
   final String id;
   final String password;
@@ -461,14 +467,23 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   DeviceIdentity? _identity;
   PeerSession? _session;
+  AppSettings? _settings;
   final _remoteIdController = TextEditingController();
   final _remotePasswordController = TextEditingController();
   final _signalingController =
-      TextEditingController(text: 'ws://192.168.31.123:8080,ws://192.168.31.122:8080');
+      TextEditingController(text: AppSettings.defaultSignalingUrls);
+  final _turnUrlController = TextEditingController();
+  final _turnUserController = TextEditingController();
+  final _turnCredController = TextEditingController();
+  final _deviceSearchController = TextEditingController();
+  List<ConnectionHistoryEntry> _history = const [];
+  final Map<String, bool> _presence = {};
+  UpdateInfo? _updateInfo;
   String? _onlineError;
   bool _diaryEnabled = false;
   String _diaryStatus = '';
-  final _diaryRepoController = TextEditingController(text: DiaryLog.defaultRepo);
+  final _diaryRepoController =
+      TextEditingController(text: DiaryLog.defaultRepo);
   final _diaryTokenController = TextEditingController();
   QualityPreset _qualityPreset = QualitySettings.defaultPreset;
   List<_SavedDevice> _savedDevices = const [];
@@ -478,12 +493,16 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    _deviceSearchController.addListener(() {
+      if (mounted) setState(() {});
+    });
     _bootstrap();
   }
 
   Future<void> _bootstrap() async {
     final identity = await DeviceIdentity.load();
     final qualityPreset = await QualitySettings.load();
+    final settings = await AppSettings.load();
     final diary = await DiaryLog.instance.settings();
     _diaryEnabled = diary.enabled;
     final prefs = await SharedPreferences.getInstance();
@@ -493,11 +512,21 @@ class _HomePageState extends State<HomePage> {
         .toList();
     _diaryRepoController.text = diary.repo;
     _diaryTokenController.text = diary.token;
+    _signalingController.text = settings.signalingUrls;
+    _turnUrlController.text = settings.turnUrl;
+    _turnUserController.text = settings.turnUsername;
+    _turnCredController.text = settings.turnCredential;
+    _history = await ConnectionHistory.load();
     if (!mounted) return;
     setState(() {
       _identity = identity;
       _qualityPreset = qualityPreset;
+      _settings = settings;
     });
+    // 更新检查（只提示不自动下载），失败静默。
+    unawaited(UpdateChecker.check(kAppVersion).then((info) {
+      if (mounted && info != null) setState(() => _updateInfo = info);
+    }));
     // 启动即注册上线等待被连，不用先手动点连接。
     // 信令 connect 失败不抛错、后台自动重连，真实状态看状态 pill，
     // 这里的 catch 只兜初始化本身的异常。
@@ -519,12 +548,92 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  /// 被控端连接确认弹窗（非无人值守时每次问）。
+  Future<bool> _askConsent(String remoteId) async {
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('有人请求控制本机'),
+        content: Text('设备 $remoteId 请求连接并控制本机。\n只接受你认识的人。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('拒绝'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('接受'),
+          ),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
+  /// 收到文件前的确认弹窗。
+  Future<bool> _askFileAccept(String name, int size) async {
+    if (!mounted) return false;
+    final mb = (size / 1024 / 1024).toStringAsFixed(1);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('对方要发送文件'),
+        content: Text('$name（$mb MB）\n接收后保存到下载/文档目录的 mydesk 文件夹。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('拒绝'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('接收'),
+          ),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
+  Future<void> _saveSettings() async {
+    final settings = _settings;
+    if (settings == null) return;
+    settings.signalingUrls = _signalingController.text.trim();
+    settings.turnUrl = _turnUrlController.text.trim();
+    settings.turnUsername = _turnUserController.text.trim();
+    settings.turnCredential = _turnCredController.text;
+    await settings.save();
+    if (mounted) setState(() {});
+  }
+
   Future<PeerSession> _ensureSession() async {
     if (_session != null) return _session!;
+    final settings = _settings ?? await AppSettings.load();
+    _settings = settings;
+    final identity = _identity!;
     final session = PeerSession(
-      identity: _identity!,
-      signaling: WebSocketSignaling(_signalingController.text.trim()),
+      identity: identity,
+      signaling: WebSocketSignaling(
+        _signalingController.text.trim(),
+        authClaim: () => identity.signalingClaim,
+        authProof: identity.signalingProof,
+      ),
+      turnUrl: settings.turnUrl,
+      turnUsername: settings.turnUsername,
+      turnCredential: settings.turnCredential,
+      unattendedAccess: settings.unattended,
+      allowControl: settings.allowControl,
+      allowFiles: settings.allowFiles,
+      audioEnabled: settings.audioEnabled,
+      adaptiveBitrate: settings.adaptiveBitrate,
+      onConsentRequest: _askConsent,
+      onFileAcceptRequest: _askFileAccept,
     );
+    session.clipboardEnabled = settings.allowClipboard;
+    session.onPresenceChanged = (deviceId, online) {
+      if (mounted) setState(() => _presence[deviceId] = online);
+    };
     await session.init();
     if (mounted) {
       setState(() {
@@ -593,6 +702,14 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (ok == true && controller.text.isNotEmpty) {
+      if (controller.text.length < 6) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('密码至少 6 位，太短容易被猜中')),
+          );
+        }
+        return;
+      }
       await _identity!.setPassword(controller.text);
       setState(() {});
     }
@@ -613,6 +730,46 @@ class _HomePageState extends State<HomePage> {
       ..._savedDevices.where((d) => d.id != id),
     ];
     if (mounted) setState(() => _savedDevices = next);
+    await _persistSavedDevices();
+  }
+
+  Future<void> _renameDevice(_SavedDevice device) async {
+    final controller = TextEditingController(text: device.name);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('给设备改名'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: '比如：家里台式机'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    setState(() {
+      _savedDevices = _savedDevices
+          .map(
+            (d) => d.id == device.id
+                ? _SavedDevice(
+                    id: d.id,
+                    password: d.password,
+                    name: controller.text.trim(),
+                  )
+                : d,
+          )
+          .toList();
+    });
     await _persistSavedDevices();
   }
 
@@ -690,8 +847,7 @@ class _HomePageState extends State<HomePage> {
                                   colors: [_teal, _blue],
                                 ),
                                 border: Border.all(
-                                  color:
-                                      Colors.white.withValues(alpha: 0.45),
+                                  color: Colors.white.withValues(alpha: 0.45),
                                 ),
                                 boxShadow: [
                                   BoxShadow(
@@ -723,8 +879,7 @@ class _HomePageState extends State<HomePage> {
                                 Text(
                                   'P2P 远程观看与操作 · v$kAppVersion',
                                   style: TextStyle(
-                                    color:
-                                        Colors.white.withValues(alpha: 0.65),
+                                    color: Colors.white.withValues(alpha: 0.65),
                                     fontSize: wide ? 17 : 14,
                                   ),
                                 ),
@@ -775,9 +930,8 @@ class _HomePageState extends State<HomePage> {
                                     ),
                                   ),
                                   _GlassButton(
-                                    label: identity.hasPassword
-                                        ? '修改密码'
-                                        : '设置密码',
+                                    label:
+                                        identity.hasPassword ? '修改密码' : '设置密码',
                                     icon: Icons.lock_outline,
                                     onPressed: _setPassword,
                                   ),
@@ -817,6 +971,27 @@ class _HomePageState extends State<HomePage> {
                                 ],
                               ),
                               const SizedBox(height: 14),
+                              _GlassField(
+                                controller: _deviceSearchController,
+                                label: '搜索设备',
+                                icon: Icons.search_rounded,
+                                onSubmitted: (_) => setState(() {}),
+                              ),
+                              const SizedBox(height: 8),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: _GlassButton(
+                                  label: '刷新在线状态',
+                                  icon: Icons.refresh_rounded,
+                                  onPressed: () async {
+                                    final s = await _ensureSession();
+                                    for (final d in _savedDevices) {
+                                      s.queryPresence(d.id);
+                                    }
+                                  },
+                                ),
+                              ),
+                              const SizedBox(height: 6),
                               _DeviceRow(
                                 name: '本机',
                                 subtitle: identity.formattedId,
@@ -846,15 +1021,30 @@ class _HomePageState extends State<HomePage> {
                                   ),
                                 )
                               else
-                                for (final device in _savedDevices) ...[
+                                for (final device in _savedDevices.where(
+                                  (d) =>
+                                      _deviceSearchController.text.isEmpty ||
+                                      d.displayName.contains(
+                                        _deviceSearchController.text,
+                                      ) ||
+                                      d.id.contains(
+                                        _deviceSearchController.text
+                                            .replaceAll(' ', ''),
+                                      ),
+                                )) ...[
                                   const Divider(color: Colors.white24),
                                   _DeviceRow(
                                     name: device.displayName,
                                     subtitle: device.formattedId,
-                                    dotColor: Colors.grey,
-                                    statusText: '状态未知，连接时检测',
+                                    dotColor: _presence[device.id] == true
+                                        ? _teal
+                                        : Colors.grey,
+                                    statusText: _presence[device.id] == true
+                                        ? '在线'
+                                        : '状态未知，点刷新检测',
                                     onConnect: () => _connectSaved(device),
                                     onRemove: () => _removeDevice(device),
+                                    onRename: () => _renameDevice(device),
                                   ),
                                 ],
                             ],
@@ -898,8 +1088,7 @@ class _HomePageState extends State<HomePage> {
                               _GlassField(
                                 controller: _signalingController,
                                 label: '信令服务器（高级）',
-                                helper:
-                                    '自动依次尝试台式机信令地址（.123/.122）',
+                                helper: '默认先走 Tailscale（换网络不影响），再回退局域网',
                                 icon: Icons.hub_outlined,
                               ),
                               SizedBox(height: cardGap),
@@ -953,12 +1142,11 @@ class _HomePageState extends State<HomePage> {
                                         '${preset.width}×${preset.height}',
                                       ),
                                       selected: _qualityPreset == preset,
-                                      onSelected: (_) =>
-                                          _selectQuality(preset),
+                                      onSelected: (_) => _selectQuality(preset),
                                       selectedColor:
                                           _teal.withValues(alpha: 0.35),
-                                      backgroundColor: Colors.white
-                                          .withValues(alpha: 0.08),
+                                      backgroundColor:
+                                          Colors.white.withValues(alpha: 0.08),
                                       labelStyle: const TextStyle(
                                         color: Colors.white,
                                       ),
@@ -999,6 +1187,109 @@ class _HomePageState extends State<HomePage> {
                                     ),
                                 ],
                               ),
+                              if (_settings != null) ...[
+                                const Divider(color: Colors.white24),
+                                _SettingSwitch(
+                                  label: '无人值守（密码对了直接连入，不再弹窗确认）',
+                                  value: _settings!.unattended,
+                                  onChanged: (v) async {
+                                    _settings!.unattended = v;
+                                    await _saveSettings();
+                                  },
+                                ),
+                                _SettingSwitch(
+                                  label: '允许被远程控制（关 = 对方只能看）',
+                                  value: _settings!.allowControl,
+                                  onChanged: (v) async {
+                                    _settings!.allowControl = v;
+                                    final s = _session;
+                                    if (s != null) s.sessionAllowControl = v;
+                                    await _saveSettings();
+                                  },
+                                ),
+                                _SettingSwitch(
+                                  label: '允许接收文件',
+                                  value: _settings!.allowFiles,
+                                  onChanged: (v) async {
+                                    _settings!.allowFiles = v;
+                                    final s = _session;
+                                    if (s != null) s.sessionAllowFiles = v;
+                                    await _saveSettings();
+                                  },
+                                ),
+                                _SettingSwitch(
+                                  label: '共享时带系统声音（平台支持时）',
+                                  value: _settings!.audioEnabled,
+                                  onChanged: (v) async {
+                                    _settings!.audioEnabled = v;
+                                    await _saveSettings();
+                                  },
+                                ),
+                                _SettingSwitch(
+                                  label: '自适应码率（网络差自动降档）',
+                                  value: _settings!.adaptiveBitrate,
+                                  onChanged: (v) async {
+                                    _settings!.adaptiveBitrate = v;
+                                    await _saveSettings();
+                                  },
+                                ),
+                                const SizedBox(height: 10),
+                                _GlassField(
+                                  controller: _turnUrlController,
+                                  label: 'TURN 中继（可选，逗号分隔多个）',
+                                  hint: 'turn:你的服务器:3478',
+                                  icon: Icons.swap_horiz_rounded,
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: _GlassField(
+                                        controller: _turnUserController,
+                                        label: 'TURN 用户名',
+                                        icon: Icons.person_outline,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: _GlassField(
+                                        controller: _turnCredController,
+                                        label: 'TURN 凭据',
+                                        icon: Icons.key_outlined,
+                                        obscure: true,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                _GlassButton(
+                                  label: '保存服务器设置（下次启动生效）',
+                                  icon: Icons.save_outlined,
+                                  onPressed: _saveSettings,
+                                ),
+                                if (!kIsWeb && Platform.isAndroid) ...[
+                                  const SizedBox(height: 10),
+                                  _GlassButton(
+                                    label: '安卓被控：打开无障碍设置',
+                                    icon: Icons.accessibility_new_rounded,
+                                    onPressed: () async {
+                                      final s = await _ensureSession();
+                                      await s.openAccessibilitySettings();
+                                    },
+                                  ),
+                                ],
+                                if (!kIsWeb && Platform.isWindows) ...[
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    '提示：Windows 锁屏/UAC 界面下普通注入会被系统拦截，锁屏后暂时不可控。',
+                                    style: TextStyle(
+                                      color:
+                                          Colors.white.withValues(alpha: 0.6),
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ],
+                              ],
                             ],
                           ),
                         ),
@@ -1007,24 +1298,57 @@ class _HomePageState extends State<HomePage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Text('日志自动上报', style: TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.bold)),
+                              const Text('日志自动上报',
+                                  style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 19,
+                                      fontWeight: FontWeight.bold)),
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
-                                title: const Text('失败自动上报到私有仓 issue', style: TextStyle(color: Colors.white)),
+                                title: const Text('失败自动上报到私有仓 issue',
+                                    style: TextStyle(color: Colors.white)),
                                 value: _diaryEnabled,
                                 activeThumbColor: _teal,
-                                onChanged: (v) async { setState(() => _diaryEnabled = v); await DiaryLog.instance.saveSettings(enabled: v, repo: _diaryRepoController.text, token: _diaryTokenController.text); },
+                                onChanged: (v) async {
+                                  setState(() => _diaryEnabled = v);
+                                  await DiaryLog.instance.saveSettings(
+                                      enabled: v,
+                                      repo: _diaryRepoController.text,
+                                      token: _diaryTokenController.text);
+                                },
                               ),
-                              _GlassField(controller: _diaryRepoController, label: '上报仓库', hint: 'owner/repo', icon: Icons.folder_outlined),
+                              _GlassField(
+                                  controller: _diaryRepoController,
+                                  label: '上报仓库',
+                                  hint: 'owner/repo',
+                                  icon: Icons.folder_outlined),
                               const SizedBox(height: 12),
-                              _GlassField(controller: _diaryTokenController, label: '上报令牌（只存本机，不内置）', icon: Icons.key_outlined, obscure: true),
+                              _GlassField(
+                                  controller: _diaryTokenController,
+                                  label: '上报令牌（只存本机，不内置）',
+                                  icon: Icons.key_outlined,
+                                  obscure: true),
                               const SizedBox(height: 12),
-                              _GlassButton(label: '保存并立即上报日志', icon: Icons.upload_rounded, onPressed: () async {
-                                await DiaryLog.instance.saveSettings(enabled: _diaryEnabled, repo: _diaryRepoController.text, token: _diaryTokenController.text);
-                                final r = await DiaryLog.instance.upload('手动上报');
-                                if (mounted) setState(() => _diaryStatus = r);
-                              }),
-                              if (_diaryStatus.isNotEmpty) Padding(padding: const EdgeInsets.only(top: 10), child: Text(_diaryStatus, style: const TextStyle(color: Colors.white70))),
+                              _GlassButton(
+                                  label: '保存并立即上报日志',
+                                  icon: Icons.upload_rounded,
+                                  onPressed: () async {
+                                    await DiaryLog.instance.saveSettings(
+                                        enabled: _diaryEnabled,
+                                        repo: _diaryRepoController.text,
+                                        token: _diaryTokenController.text);
+                                    final r =
+                                        await DiaryLog.instance.upload('手动上报');
+                                    if (mounted) {
+                                      setState(() => _diaryStatus = r);
+                                    }
+                                  }),
+                              if (_diaryStatus.isNotEmpty)
+                                Padding(
+                                    padding: const EdgeInsets.only(top: 10),
+                                    child: Text(_diaryStatus,
+                                        style: const TextStyle(
+                                            color: Colors.white70))),
                             ],
                           ),
                         ),
@@ -1034,8 +1358,7 @@ class _HomePageState extends State<HomePage> {
                             animation: _session!,
                             builder: (_, __) {
                               final session = _session!;
-                              final dotColor = switch (
-                                  session.signalingState) {
+                              final dotColor = switch (session.signalingState) {
                                 SignalingConnectionState.connected => _teal,
                                 SignalingConnectionState.reconnecting =>
                                   Colors.amber,
@@ -1053,6 +1376,17 @@ class _HomePageState extends State<HomePage> {
                                     const SizedBox(height: 12),
                                     _StatusPill(text: session.noticeText),
                                   ],
+                                  if (session.state == SessionState.connected &&
+                                      session.isHostRole) ...[
+                                    const SizedBox(height: 12),
+                                    _GlassButton(
+                                      label: '结束对方对本机的连接',
+                                      icon: Icons.call_end_rounded,
+                                      onPressed: () => session.hangUp(
+                                        endText: '已结束对方的连接，在线等待',
+                                      ),
+                                    ),
+                                  ],
                                 ],
                               );
                             },
@@ -1062,6 +1396,75 @@ class _HomePageState extends State<HomePage> {
                             text: _onlineError!,
                             dotColor: Colors.redAccent,
                           ),
+                        if (_updateInfo != null) ...[
+                          const SizedBox(height: 18),
+                          _GlassCard(
+                            radius: 22,
+                            padding: const EdgeInsets.all(18),
+                            child: Text(
+                              '有新版本 v${_updateInfo!.latestVersion}，'
+                              '请到 GitHub 发布页下载：${_updateInfo!.releaseUrl}',
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ),
+                        ],
+                        if (_history.isNotEmpty) ...[
+                          SizedBox(height: cardGap),
+                          _GlassCard(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    const Icon(
+                                      Icons.history_rounded,
+                                      color: _teal,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    const Expanded(
+                                      child: Text(
+                                        '连接历史',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontSize: 19,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                    _GlassButton(
+                                      label: '清空',
+                                      icon: Icons.clear_all_rounded,
+                                      onPressed: () async {
+                                        await ConnectionHistory.clear();
+                                        if (mounted) {
+                                          setState(() => _history = const []);
+                                        }
+                                      },
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                for (final entry in _history.take(10))
+                                  Padding(
+                                    padding:
+                                        const EdgeInsets.symmetric(vertical: 3),
+                                    child: Text(
+                                      '${entry.at.month}/${entry.at.day} '
+                                      '${entry.at.hour.toString().padLeft(2, '0')}:'
+                                      '${entry.at.minute.toString().padLeft(2, '0')} · '
+                                      '${entry.role == 'host' ? '对方连入' : '本机连出'} '
+                                      '${entry.remoteId} · ${entry.result}',
+                                      style: TextStyle(
+                                        color: Colors.white
+                                            .withValues(alpha: 0.75),
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 18),
                         _GlassCard(
                           radius: 22,
@@ -1078,11 +1481,10 @@ class _HomePageState extends State<HomePage> {
                               Expanded(
                                 child: Text(
                                   _isIOS
-                                      ? 'iOS 说明：可以观看和控制其他设备，也可以广播共享本机屏幕；受系统限制，iOS 不能被远程控制。'
-                                      : '说明：P2P 直连优先，画面不经服务器；打洞失败时可在代码中配置 TURN 中继。',
+                                      ? 'iOS 说明：可以观看和控制其他设备；受系统限制，iOS 不能被远程控制。本机屏幕广播的画面转发还在联调中，暂不可用。'
+                                      : '说明：P2P 直连优先，画面不经服务器。信令默认走 Tailscale 地址，换 WiFi、换地方、局域网 IP 变化都不受影响（Tailscale 虚拟地址不变）；打洞失败时可在设置里填 TURN 中继。',
                                   style: TextStyle(
-                                    color:
-                                        Colors.white.withValues(alpha: 0.68),
+                                    color: Colors.white.withValues(alpha: 0.68),
                                     height: 1.45,
                                   ),
                                 ),
@@ -1100,6 +1502,38 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
+/// 设置区一行开关：标签 + Switch。
+class _SettingSwitch extends StatelessWidget {
+  const _SettingSwitch({
+    required this.label,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final String label;
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Expanded(
+          child: Text(
+            label,
+            style: TextStyle(color: Colors.white.withValues(alpha: 0.85)),
+          ),
+        ),
+        Switch(
+          value: value,
+          activeThumbColor: _teal,
+          onChanged: onChanged,
+        ),
+      ],
+    );
+  }
+}
+
 /// 设备列表一行：图标 + 名称/设备号 + 在线状态点 + 一键连接。
 class _DeviceRow extends StatelessWidget {
   const _DeviceRow({
@@ -1109,6 +1543,7 @@ class _DeviceRow extends StatelessWidget {
     required this.statusText,
     this.onConnect,
     this.onRemove,
+    this.onRename,
   });
 
   final String name;
@@ -1117,6 +1552,7 @@ class _DeviceRow extends StatelessWidget {
   final String statusText;
   final VoidCallback? onConnect;
   final VoidCallback? onRemove;
+  final VoidCallback? onRename;
 
   @override
   Widget build(BuildContext context) {
@@ -1181,6 +1617,13 @@ class _DeviceRow extends StatelessWidget {
             onPressed: onConnect,
           ),
         ],
+        if (onRename != null)
+          IconButton(
+            tooltip: '改名',
+            icon: const Icon(Icons.edit_outlined),
+            color: Colors.white70,
+            onPressed: onRename,
+          ),
         if (onRemove != null)
           IconButton(
             tooltip: '删除设备',
@@ -1204,7 +1647,26 @@ class RemotePage extends StatefulWidget {
 
 class _RemotePageState extends State<RemotePage> {
   final _textController = TextEditingController();
+  final _chatController = TextEditingController();
+  final _videoFocus = FocusNode();
   bool _showKeyboard = false;
+  bool _showChat = false;
+
+  /// 缩放模式：画面可双指/滚轮缩放平移，不发远端指针。
+  bool _zoomMode = false;
+
+  /// 触控板模式：手指滑动是相对移动虚拟光标，而不是点哪按哪。
+  bool _touchpadMode = false;
+  Offset _virtualCursor = const Offset(0.5, 0.5);
+
+  /// 物理键盘透传开关（桌面主控端）：开时本页按键直达远端。
+  bool _keyboardCapture = false;
+
+  /// 伪全屏：隐藏顶/底工具栏只剩画面。
+  bool _barsHidden = false;
+
+  int _activePointers = 0;
+  double _twoFingerAccum = 0;
 
   /// 最近一次指针位置：pan 结束/手势取消时没有位置参数，
   /// 靠它补发 up，避免远端左键按下后不释放。
@@ -1215,7 +1677,127 @@ class _RemotePageState extends State<RemotePage> {
   @override
   void dispose() {
     _textController.dispose();
+    _chatController.dispose();
+    _videoFocus.dispose();
     super.dispose();
+  }
+
+  Future<void> _sendFile() async {
+    try {
+      final picked = await FilePicker.pickFiles();
+      final file = picked.isEmpty ? null : picked.first;
+      if (file == null || file.path == null) return;
+      final bytes = await File(file.path!).readAsBytes();
+      await session.sendFile(file.name, bytes);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('发送文件失败：$e')),
+        );
+      }
+    }
+  }
+
+  void _sendChat() {
+    final text = _chatController.text;
+    if (text.trim().isEmpty) return;
+    session.sendChat(text);
+    _chatController.clear();
+    setState(() {});
+  }
+
+  void _sendCombo(String key, List<String> modifiers) {
+    session.sendInput({
+      'kind': 'key',
+      'type': 'press',
+      'key': key,
+      'modifiers': modifiers,
+    });
+  }
+
+  /// 物理键盘事件 -> 输入协议。普通字符走 text（不受远端布局影响），
+  /// 带 Ctrl/Alt/Meta 的走 key+modifiers 组合键，特殊键按名发送。
+  KeyEventResult _onKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_keyboardCapture) return KeyEventResult.ignored;
+    if (event is KeyUpEvent) {
+      // press 语义已在 down 时一次发完，up 不重复发。
+      return KeyEventResult.handled;
+    }
+    final key = event.logicalKey;
+    final special = <LogicalKeyboardKey, String>{
+      LogicalKeyboardKey.enter: 'Enter',
+      LogicalKeyboardKey.numpadEnter: 'Enter',
+      LogicalKeyboardKey.escape: 'Escape',
+      LogicalKeyboardKey.tab: 'Tab',
+      LogicalKeyboardKey.backspace: 'Backspace',
+      LogicalKeyboardKey.delete: 'Delete',
+      LogicalKeyboardKey.arrowLeft: 'ArrowLeft',
+      LogicalKeyboardKey.arrowRight: 'ArrowRight',
+      LogicalKeyboardKey.arrowUp: 'ArrowUp',
+      LogicalKeyboardKey.arrowDown: 'ArrowDown',
+      LogicalKeyboardKey.home: 'Home',
+      LogicalKeyboardKey.end: 'End',
+      LogicalKeyboardKey.pageUp: 'PageUp',
+      LogicalKeyboardKey.pageDown: 'PageDown',
+      LogicalKeyboardKey.f1: 'F1',
+      LogicalKeyboardKey.f2: 'F2',
+      LogicalKeyboardKey.f3: 'F3',
+      LogicalKeyboardKey.f4: 'F4',
+      LogicalKeyboardKey.f5: 'F5',
+      LogicalKeyboardKey.f6: 'F6',
+      LogicalKeyboardKey.f7: 'F7',
+      LogicalKeyboardKey.f8: 'F8',
+      LogicalKeyboardKey.f9: 'F9',
+      LogicalKeyboardKey.f10: 'F10',
+      LogicalKeyboardKey.f11: 'F11',
+      LogicalKeyboardKey.f12: 'F12',
+      LogicalKeyboardKey.insert: 'Insert',
+      LogicalKeyboardKey.capsLock: 'CapsLock',
+    };
+    if (key == LogicalKeyboardKey.controlLeft ||
+        key == LogicalKeyboardKey.controlRight ||
+        key == LogicalKeyboardKey.altLeft ||
+        key == LogicalKeyboardKey.altRight ||
+        key == LogicalKeyboardKey.shiftLeft ||
+        key == LogicalKeyboardKey.shiftRight ||
+        key == LogicalKeyboardKey.metaLeft ||
+        key == LogicalKeyboardKey.metaRight) {
+      return KeyEventResult.handled; // 修饰键本身不单独发，等组合。
+    }
+    final hardware = HardwareKeyboard.instance;
+    final modifiers = <String>[
+      if (hardware.isControlPressed) 'ctrl',
+      if (hardware.isAltPressed) 'alt',
+      if (hardware.isShiftPressed) 'shift',
+      if (hardware.isMetaPressed) 'meta',
+    ];
+    final name = special[key];
+    if (name != null) {
+      session.sendInput({
+        'kind': 'key',
+        'type': 'press',
+        'key': name,
+        if (modifiers.isNotEmpty) 'modifiers': modifiers,
+      });
+      return KeyEventResult.handled;
+    }
+    final character = event.character;
+    if (character != null && character.isNotEmpty) {
+      if (modifiers.contains('ctrl') ||
+          modifiers.contains('alt') ||
+          modifiers.contains('meta')) {
+        session.sendInput({
+          'kind': 'key',
+          'type': 'press',
+          'key': character.toLowerCase(),
+          'modifiers': modifiers,
+        });
+      } else {
+        session.sendInput({'kind': 'text', 'text': character});
+      }
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
   }
 
   void _sendText() {
@@ -1262,74 +1844,167 @@ class _RemotePageState extends State<RemotePage> {
           Positioned.fill(
             child: LayoutBuilder(
               builder: (context, constraints) {
+                // Contain 黑边修正：视频实际只占控件中央一块矩形，
+                // 坐标按这块矩形归一化，否则宽高比不一致时点击偏移。
+                Offset normalize(Offset pos) {
+                  final vw = session.remoteRenderer.videoWidth.toDouble();
+                  final vh = session.remoteRenderer.videoHeight.toDouble();
+                  if (vw <= 0 || vh <= 0) {
+                    return Offset(
+                      pos.dx / constraints.maxWidth,
+                      pos.dy / constraints.maxHeight,
+                    );
+                  }
+                  final scale = [
+                    constraints.maxWidth / vw,
+                    constraints.maxHeight / vh,
+                  ].reduce((a, b) => a < b ? a : b);
+                  final w = vw * scale;
+                  final h = vh * scale;
+                  final ox = (constraints.maxWidth - w) / 2;
+                  final oy = (constraints.maxHeight - h) / 2;
+                  return Offset(
+                    ((pos.dx - ox) / w).clamp(0, 1),
+                    ((pos.dy - oy) / h).clamp(0, 1),
+                  );
+                }
+
                 void sendPointer(
                   String type,
                   Offset pos, {
                   String button = 'left',
                 }) {
                   _lastPointerPos = pos;
+                  final n = normalize(pos);
                   session.sendInput({
                     'kind': 'mouse',
                     'type': type,
-                    'x': pos.dx / constraints.maxWidth,
-                    'y': pos.dy / constraints.maxHeight,
+                    'x': n.dx,
+                    'y': n.dy,
                     'button': button,
                   });
                 }
 
-                return Listener(
-                  onPointerSignal: (event) {
-                    if (event is! PointerScrollEvent) return;
-                    // Flutter scrollDelta 正 dy 为向下滚；协议 deltaY
-                    // 正为向上滚（格数），故取负并按约 100 逻辑像素一格换算。
-                    session.sendInput({
-                      'kind': 'mouse',
-                      'type': 'wheel',
-                      'x': event.localPosition.dx / constraints.maxWidth,
-                      'y': event.localPosition.dy / constraints.maxHeight,
-                      'deltaY': -event.scrollDelta.dy / 100,
-                      'deltaX': event.scrollDelta.dx / 100,
-                    });
-                  },
-                  child: GestureDetector(
-                    // tap 用 click 一次发完；拖动才 down/move/up，
-                    // 避免 tap 与 pan 抢手势时误发 up 或左键不释放。
-                    onTapUp: (d) => sendPointer('click', d.localPosition),
-                    onPanStart: (d) => sendPointer('down', d.localPosition),
-                    onPanUpdate: (d) => sendPointer('move', d.localPosition),
-                    onPanEnd: (_) => sendPointer('up', _lastPointerPos),
-                    onPanCancel: () => sendPointer('up', _lastPointerPos),
-                    // 桌面右键 / 中键。
-                    onSecondaryTapDown: (d) => sendPointer(
-                      'down',
-                      d.localPosition,
-                      button: 'right',
+                void sendTouchpad(String type, DragUpdateDetails? update) {
+                  if (update != null) {
+                    _virtualCursor = Offset(
+                      (_virtualCursor.dx +
+                              update.delta.dx / constraints.maxWidth)
+                          .clamp(0, 1),
+                      (_virtualCursor.dy +
+                              update.delta.dy / constraints.maxHeight)
+                          .clamp(0, 1),
+                    );
+                  }
+                  session.sendInput({
+                    'kind': 'mouse',
+                    'type': type,
+                    'x': _virtualCursor.dx,
+                    'y': _virtualCursor.dy,
+                    'button': 'left',
+                  });
+                }
+
+                final videoView = RTCVideoView(
+                  session.remoteRenderer,
+                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                );
+                if (_zoomMode) {
+                  return InteractiveViewer(
+                    minScale: 1,
+                    maxScale: 4,
+                    child: SizedBox(
+                      width: constraints.maxWidth,
+                      height: constraints.maxHeight,
+                      child: videoView,
                     ),
-                    onSecondaryTapUp: (d) => sendPointer(
-                      'up',
-                      d.localPosition,
-                      button: 'right',
-                    ),
-                    onTertiaryTapDown: (d) => sendPointer(
-                      'down',
-                      d.localPosition,
-                      button: 'middle',
-                    ),
-                    onTertiaryTapUp: (d) => sendPointer(
-                      'up',
-                      d.localPosition,
-                      button: 'middle',
-                    ),
-                    // 触屏长按 = 右键单击（tap 此时未发出左键，无需释放）。
-                    onLongPressStart: (d) => sendPointer(
-                      'click',
-                      d.localPosition,
-                      button: 'right',
-                    ),
-                    child: RTCVideoView(
-                      session.remoteRenderer,
-                      objectFit:
-                          RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                  );
+                }
+                return Focus(
+                  focusNode: _videoFocus,
+                  autofocus: _keyboardCapture,
+                  onKeyEvent: _onKeyEvent,
+                  child: Listener(
+                    onPointerDown: (_) => _activePointers++,
+                    onPointerUp: (_) => _activePointers--,
+                    onPointerCancel: (_) => _activePointers--,
+                    onPointerMove: (event) {
+                      // 双指滑动 = 滚轮。
+                      if (_activePointers < 2) return;
+                      _twoFingerAccum += event.delta.dy;
+                      if (_twoFingerAccum.abs() > 48) {
+                        session.sendInput({
+                          'kind': 'mouse',
+                          'type': 'wheel',
+                          'x': 0.5,
+                          'y': 0.5,
+                          'deltaY': -_twoFingerAccum / 48,
+                          'deltaX': 0,
+                        });
+                        _twoFingerAccum = 0;
+                      }
+                    },
+                    child: Listener(
+                      onPointerSignal: (event) {
+                        if (event is! PointerScrollEvent) return;
+                        // Flutter scrollDelta 正 dy 为向下滚；协议 deltaY
+                        // 正为向上滚（格数），故取负并按约 100 逻辑像素一格换算。
+                        session.sendInput({
+                          'kind': 'mouse',
+                          'type': 'wheel',
+                          'x': event.localPosition.dx / constraints.maxWidth,
+                          'y': event.localPosition.dy / constraints.maxHeight,
+                          'deltaY': -event.scrollDelta.dy / 100,
+                          'deltaX': event.scrollDelta.dx / 100,
+                        });
+                      },
+                      child: GestureDetector(
+                        // tap 用 click 一次发完；拖动才 down/move/up，
+                        // 避免 tap 与 pan 抢手势时误发 up 或左键不释放。
+                        onTapUp: (d) => _touchpadMode
+                            ? sendTouchpad('click', null)
+                            : sendPointer('click', d.localPosition),
+                        onPanStart: (d) => _touchpadMode
+                            ? sendTouchpad('down', null)
+                            : sendPointer('down', d.localPosition),
+                        onPanUpdate: (d) => _touchpadMode
+                            ? sendTouchpad('move', d)
+                            : sendPointer('move', d.localPosition),
+                        onPanEnd: (_) => _touchpadMode
+                            ? sendTouchpad('up', null)
+                            : sendPointer('up', _lastPointerPos),
+                        onPanCancel: () => _touchpadMode
+                            ? sendTouchpad('up', null)
+                            : sendPointer('up', _lastPointerPos),
+                        // 桌面右键 / 中键。
+                        onSecondaryTapDown: (d) => sendPointer(
+                          'down',
+                          d.localPosition,
+                          button: 'right',
+                        ),
+                        onSecondaryTapUp: (d) => sendPointer(
+                          'up',
+                          d.localPosition,
+                          button: 'right',
+                        ),
+                        onTertiaryTapDown: (d) => sendPointer(
+                          'down',
+                          d.localPosition,
+                          button: 'middle',
+                        ),
+                        onTertiaryTapUp: (d) => sendPointer(
+                          'up',
+                          d.localPosition,
+                          button: 'middle',
+                        ),
+                        // 触屏长按 = 右键单击（tap 此时未发出左键，无需释放）。
+                        onLongPressStart: (d) => sendPointer(
+                          'click',
+                          d.localPosition,
+                          button: 'right',
+                        ),
+                        child: videoView,
+                      ),
                     ),
                   ),
                 );
@@ -1377,7 +2052,9 @@ class _RemotePageState extends State<RemotePage> {
                         animation: session,
                         builder: (_, __) => Text(
                           '${session.statusText} · '
-                          '${session.signalingStatusText}',
+                          '${session.signalingStatusText}'
+                          '${session.statsText.isEmpty ? '' : ' · ${session.statsText}'}'
+                          '${session.noticeText.isEmpty ? '' : ' · ${session.noticeText}'}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
@@ -1387,6 +2064,18 @@ class _RemotePageState extends State<RemotePage> {
                           ),
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 12),
+                    _GlassButton(
+                      label: '文件',
+                      icon: Icons.attach_file_rounded,
+                      onPressed: _sendFile,
+                    ),
+                    const SizedBox(width: 12),
+                    _GlassButton(
+                      label: '聊天',
+                      icon: Icons.chat_bubble_outline_rounded,
+                      onPressed: () => setState(() => _showChat = !_showChat),
                     ),
                     const SizedBox(width: 12),
                     _GlassButton(
@@ -1409,7 +2098,7 @@ class _RemotePageState extends State<RemotePage> {
               ),
             ),
           ),
-          if (!_showKeyboard)
+          if (!_showKeyboard && !_barsHidden)
             Positioned(
               left: 16,
               right: 16,
@@ -1451,11 +2140,43 @@ class _RemotePageState extends State<RemotePage> {
                           label: '键盘',
                           icon: Icons.keyboard_rounded,
                           primary: true,
+                          onPressed: () => setState(() => _showKeyboard = true),
+                        ),
+                        _GlassButton(
+                          label: _zoomMode ? '退出缩放' : '缩放',
+                          icon: Icons.zoom_in_rounded,
                           onPressed: () =>
-                              setState(() => _showKeyboard = true),
+                              setState(() => _zoomMode = !_zoomMode),
+                        ),
+                        _GlassButton(
+                          label: _touchpadMode ? '触控板开' : '触控板',
+                          icon: Icons.touch_app_rounded,
+                          onPressed: () => setState(
+                            () => _touchpadMode = !_touchpadMode,
+                          ),
+                        ),
+                        _GlassButton(
+                          label: '隐藏底栏',
+                          icon: Icons.fullscreen_rounded,
+                          onPressed: () => setState(() => _barsHidden = true),
                         ),
                       ],
                     ),
+                  ),
+                ),
+              ),
+            ),
+          if (_barsHidden)
+            Positioned(
+              top: 10,
+              right: 10,
+              child: SafeArea(
+                child: Opacity(
+                  opacity: 0.55,
+                  child: _GlassButton(
+                    label: '显示底栏',
+                    icon: Icons.fullscreen_exit_rounded,
+                    onPressed: () => setState(() => _barsHidden = false),
                   ),
                 ),
               ),
@@ -1492,6 +2213,26 @@ class _RemotePageState extends State<RemotePage> {
                           ),
                         ],
                       ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '物理键盘透传（桌面端：点开后直接敲键盘）',
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.85),
+                              ),
+                            ),
+                          ),
+                          Switch(
+                            value: _keyboardCapture,
+                            activeThumbColor: _teal,
+                            onChanged: (v) {
+                              setState(() => _keyboardCapture = v);
+                              if (v) _videoFocus.requestFocus();
+                            },
+                          ),
+                        ],
+                      ),
                       const SizedBox(height: 12),
                       Wrap(
                         spacing: 8,
@@ -1511,12 +2252,138 @@ class _RemotePageState extends State<RemotePage> {
                             'End',
                             'PageUp',
                             'PageDown',
+                            'F1',
+                            'F2',
+                            'F3',
+                            'F4',
+                            'F5',
+                            'F6',
+                            'F7',
+                            'F8',
+                            'F9',
+                            'F10',
+                            'F11',
+                            'F12',
                           ])
                             _GlassButton(
                               label: key,
                               icon: Icons.keyboard_return_rounded,
                               onPressed: () => _sendKey(key),
                             ),
+                          _GlassButton(
+                            label: 'Ctrl+C',
+                            icon: Icons.copy_rounded,
+                            onPressed: () => _sendCombo('c', ['ctrl']),
+                          ),
+                          _GlassButton(
+                            label: 'Ctrl+V',
+                            icon: Icons.paste_rounded,
+                            onPressed: () => _sendCombo('v', ['ctrl']),
+                          ),
+                          _GlassButton(
+                            label: 'Ctrl+Z',
+                            icon: Icons.undo_rounded,
+                            onPressed: () => _sendCombo('z', ['ctrl']),
+                          ),
+                          _GlassButton(
+                            label: 'Alt+Tab',
+                            icon: Icons.tab_rounded,
+                            onPressed: () => _sendCombo('Tab', ['alt']),
+                          ),
+                          _GlassButton(
+                            label: 'Win+D',
+                            icon: Icons.desktop_windows_rounded,
+                            onPressed: () => _sendCombo('d', ['meta']),
+                          ),
+                          _GlassButton(
+                            label: 'Ctrl+Alt+Del',
+                            icon: Icons.lock_outline,
+                            onPressed: () =>
+                                _sendCombo('Delete', ['ctrl', 'alt']),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        '注：Ctrl+Alt+Del 是系统安全组合，锁屏/安全桌面下普通注入无法送达（系统限制）。',
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.55),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          if (_showChat)
+            Positioned(
+              right: 16,
+              top: 90,
+              bottom: 90,
+              width: 300,
+              child: SafeArea(
+                child: _GlassCard(
+                  radius: 24,
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const Text(
+                        '会话聊天',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Expanded(
+                        child: AnimatedBuilder(
+                          animation: session,
+                          builder: (_, __) => ListView(
+                            children: [
+                              for (final entry in session.chatLog)
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 3),
+                                  child: Text(
+                                    '${entry.fromRemote ? '对方' : '我'}：${entry.text}',
+                                    style: TextStyle(
+                                      color: entry.fromRemote
+                                          ? Colors.white
+                                          : _teal,
+                                    ),
+                                  ),
+                                ),
+                              if (session.chatLog.isEmpty)
+                                Text(
+                                  '暂无消息',
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.5),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: _GlassField(
+                              controller: _chatController,
+                              label: '消息',
+                              icon: Icons.chat_bubble_outline_rounded,
+                              onSubmitted: (_) => _sendChat(),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          _GlassButton(
+                            label: '发送',
+                            icon: Icons.send_rounded,
+                            primary: true,
+                            onPressed: _sendChat,
+                          ),
                         ],
                       ),
                     ],
