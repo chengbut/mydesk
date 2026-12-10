@@ -5,7 +5,10 @@ import 'package:flutter/services.dart';
 /// 把远端鼠标/键盘事件注入本机。
 /// 通过平台通道交给原生层：Windows 用 SendInput（native/windows/，
 /// CI 生成 windows/ 后由 inject.py 注入 runner），macOS 用 CGEvent，
-/// Android 用无障碍服务。原生实现未接入时静默忽略，不影响观看。
+/// Android 用无障碍服务（native/android/，CI 生成 android/ 后由
+/// inject_android.py 注入）。原生实现未接入时静默忽略，不影响观看。
+/// Android 另有同通道方法：`isAccessibilityEnabled`（查无障碍服务是否
+/// 启用）、`openAccessibilitySettings`（打开系统无障碍设置页）。
 ///
 /// 事件协议（主控端 sendInput 与被控端原生层共同遵守）：
 /// - 鼠标：`{kind: 'mouse', type: 'move'|'down'|'up'|'click'|'wheel',
@@ -13,18 +16,53 @@ import 'package:flutter/services.dart';
 ///   deltaY/deltaX: 滚轮格数（wheel 时，正 deltaY 为向上滚）}`
 /// - 键盘：`{kind: 'key', type: 'down'|'up'|'press'（默认 press），
 ///   key: 'Enter'|'Escape'|'ArrowLeft'|'F5'|'a' 等键名，
-///   或 vk: Windows 虚拟键码，或 text: 要输入的文本}`
+///   或 vk: Windows 虚拟键码，或 text: 要输入的文本，
+///   modifiers: ['ctrl'|'alt'|'shift'|'meta', ...] 组合键修饰键}`
 /// - 文本：`{kind: 'text', text: '...'}`（按 Unicode 直接输入）
 class InputInjector {
   static const _channel = MethodChannel('mydesk/input');
 
-  Future<void> inject(Map<String, dynamic> event) async {
+  /// 注入一个事件。成功返回 null；失败返回给用户看的原因字符串
+  /// （不再静默吞错：主控端需要知道“为什么点不动”）。
+  /// 事件可带 `modifiers: ['ctrl','alt','shift','meta']` 表示组合键，
+  /// 原生层（Windows/Android/macOS）会在主键前后按下/释放修饰键。
+  Future<String?> inject(Map<String, dynamic> event) async {
     try {
       await _channel.invokeMethod('inject', event);
+      return null;
     } on MissingPluginException {
-      // 原生注入未实现（该平台尚未接入）。
+      return '这台被控设备暂不支持远程控制（原生注入未接入）';
+    } on PlatformException catch (e) {
+      if (e.code == 'accessibility_disabled') {
+        return '被控端未启用 mydesk 无障碍服务，暂时只能看不能控';
+      }
+      // 常见于 Windows UIPI/安全桌面拦截。
+      return '输入注入失败：${e.message ?? e.code}';
+    }
+  }
+
+  /// Android 无障碍服务是否已启用（注入事件的前置条件）。
+  /// 非 Android 平台原生层不实现该方法，返回 false。
+  Future<bool> isAccessibilityEnabled() async {
+    try {
+      return await _channel.invokeMethod<bool>('isAccessibilityEnabled') ??
+          false;
+    } on MissingPluginException {
+      return false;
     } on PlatformException {
-      // 注入失败不打断会话（如前台窗口以管理员权限运行被 UIPI 拦截）。
+      return false;
+    }
+  }
+
+  /// 打开系统无障碍设置页，引导用户启用 mydesk 无障碍服务（仅 Android）。
+  /// 其他平台静默忽略。
+  Future<void> openAccessibilitySettings() async {
+    try {
+      await _channel.invokeMethod('openAccessibilitySettings');
+    } on MissingPluginException {
+      // 该平台无无障碍概念。
+    } on PlatformException {
+      // 设置页拉起失败不打断会话。
     }
   }
 
