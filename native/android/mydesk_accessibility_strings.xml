@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_description">mydesk 远程控制输入注入：允许被连接的一方在本机执行点按、滑动、按键与文本输入。仅在远程会话密码校验通过后才会收到事件。</string>
+</resources>
