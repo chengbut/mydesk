@@ -154,9 +154,42 @@ class ClipboardSyncService {
     send({'type': 'clipboard', 'text': text, 'seq': _seq});
   }
 
+  /// 最近一次收到的远端剪贴板图片（PNG/JPEG 字节）。
+  /// Flutter 的 Clipboard API 只能读写文本，图片无法写进系统剪贴板，
+  /// 这里只做到“传过来并交给 UI 展示/保存”，这是平台 API 限制。
+  List<int>? lastRemoteImage;
+
+  /// 远端图片到达回调（UI 可提示并提供保存）。
+  void Function(List<int> bytes)? onRemoteImage;
+
+  /// 把一张图片发给对端（走同一 control 通道，base64 文本帧）。
+  /// 单张上限约 5MB（base64 后约 6.7MB），再大请用文件传输。
+  void sendImage(List<int> bytes) {
+    if (bytes.length > 5 * 1024 * 1024) {
+      onError?.call('剪贴板图片过大，未同步');
+      return;
+    }
+    final send = _send;
+    if (send == null) return;
+    send({'type': 'clipboard_image', 'base64': base64Encode(bytes)});
+  }
+
   /// 处理对端发来的 clipboard 帧（peer_session onMessage 转发进来）。
   /// 非 clipboard 帧忽略，方便集成方无条件转发。
   Future<void> handleMessage(Map<String, dynamic> data) async {
+    if (data['type'] == 'clipboard_image') {
+      final encoded = data['base64'];
+      if (encoded is String) {
+        try {
+          final bytes = base64Decode(encoded);
+          lastRemoteImage = bytes;
+          onRemoteImage?.call(bytes);
+        } catch (_) {
+          // 坏帧忽略。
+        }
+      }
+      return;
+    }
     if (data['type'] != 'clipboard') return;
     final text = data['text'];
     if (text is! String) return;
