@@ -62,9 +62,18 @@ class WebSocketSignaling implements SignalingClient {
     this.heartbeatInterval = const Duration(seconds: 25),
     this.initialReconnectDelay = const Duration(seconds: 1),
     this.maxReconnectDelay = const Duration(seconds: 30),
+    this.authClaim,
+    this.authProof,
   });
 
   final String url;
+
+  /// 信令注册鉴权（防抢号）：服务器连接后先下发一次性 nonce，
+  /// 注册时带 authClaim（首次认领，TOFU）与 authProof（对 nonce 的应答）。
+  /// 不提供时退化为旧协议裸注册（仅兼容旧服务器，会被新服务器视为
+  /// 未认领设备）。
+  final String Function()? authClaim;
+  final String Function(String nonce)? authProof;
 
   /// 心跳 ping 间隔；为 Duration.zero 时不发心跳。
   final Duration heartbeatInterval;
@@ -85,6 +94,8 @@ class WebSocketSignaling implements SignalingClient {
 
   bool _closed = false;
   bool _connecting = false;
+  bool _authRejected = false;
+  Timer? _nonceTimer;
   int _generation = 0;
   int _reconnectAttempt = 0;
   int _urlIndex = 0;
@@ -127,6 +138,7 @@ class WebSocketSignaling implements SignalingClient {
     if (_closed) {
       throw StateError('WebSocketSignaling 已关闭，请重新创建实例');
     }
+    _authRejected = false;
     final deviceChanged = _deviceId != deviceId;
     _deviceId = deviceId;
     if (_state == SignalingConnectionState.connected) {
@@ -147,7 +159,11 @@ class WebSocketSignaling implements SignalingClient {
     _connecting = true;
     final generation = ++_generation;
     try {
-      final candidates = url.split(RegExp(r'[,;]')).map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+      final candidates = url
+          .split(RegExp(r'[,;]'))
+          .map((e) => e.trim())
+          .where((e) => e.isNotEmpty)
+          .toList();
       final target = candidates[_urlIndex % candidates.length];
       _urlIndex++;
       DiaryLog.instance.add('信令尝试 $target 设备=$_deviceId');
@@ -162,7 +178,12 @@ class WebSocketSignaling implements SignalingClient {
       );
       await channel.ready.timeout(const Duration(seconds: 6));
       if (_closed || generation != _generation) return;
-      _sendRegister();
+      // 新服务器先下发 auth_nonce，收到后再带 proof 注册；
+      // 旧服务器不下发 nonce，1.5 秒后退化为裸注册兼容。
+      _nonceTimer?.cancel();
+      _nonceTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (!_closed && generation == _generation) _sendRegister();
+      });
       // 必须等服务器 registered 确认才算上线；旧服务器无确认则超时换下一地址。
       _registerTimer?.cancel();
       _registerTimer = Timer(const Duration(seconds: 5), () {
@@ -181,7 +202,11 @@ class WebSocketSignaling implements SignalingClient {
     if (generation != _generation || raw is! String) return;
     try {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
-      if (decoded['type'] == 'registered') {
+      if (decoded['type'] == 'auth_nonce') {
+        _nonceTimer?.cancel();
+        final nonce = decoded['nonce'];
+        if (nonce is String && nonce.isNotEmpty) _sendRegister(nonce: nonce);
+      } else if (decoded['type'] == 'registered') {
         _registerTimer?.cancel();
         _reconnectAttempt = 0;
         _setState(SignalingConnectionState.connected);
@@ -189,6 +214,15 @@ class WebSocketSignaling implements SignalingClient {
         DiaryLog.instance.add('信令注册成功 设备=$_deviceId');
       } else if (decoded['type'] == 'error') {
         DiaryLog.instance.add('信令错误 ${decoded['code']} 对方=${decoded['to']}');
+        if (decoded['code'] == 'auth_failed') {
+          // 设备号已被别的密钥认领：再重连也是被拒，停下等用户处理，
+          // 避免无限重连触发服务器封禁。
+          _authRejected = true;
+          _registerTimer?.cancel();
+          _setState(SignalingConnectionState.disconnected);
+          DiaryLog.instance.add('信令注册鉴权失败：设备号已被认领');
+          return;
+        }
         if (!_controller.isClosed) {
           _controller.add({'kind': 'peer_offline', 'from': decoded['to']});
         }
@@ -212,6 +246,7 @@ class WebSocketSignaling implements SignalingClient {
     if (_closed || generation != _generation) return;
     _generation++;
     _registerTimer?.cancel();
+    _nonceTimer?.cancel();
     _stopHeartbeat();
     final subscription = _subscription;
     _subscription = null;
@@ -226,7 +261,7 @@ class WebSocketSignaling implements SignalingClient {
   }
 
   void _scheduleReconnect() {
-    if (_closed || _reconnectTimer != null) return;
+    if (_closed || _authRejected || _reconnectTimer != null) return;
     final factor = 1 << min(_reconnectAttempt, 10);
     _reconnectAttempt++;
     var delay = initialReconnectDelay * factor;
@@ -255,8 +290,16 @@ class WebSocketSignaling implements SignalingClient {
     _heartbeatTimer = null;
   }
 
-  void _sendRegister() {
-    _channel?.sink.add(jsonEncode({'type': 'register', 'deviceId': _deviceId}));
+  void _sendRegister({String? nonce}) {
+    final claim = authClaim;
+    final proof = authProof;
+    _channel?.sink.add(jsonEncode({
+      'type': 'register',
+      'deviceId': _deviceId,
+      'v': 1,
+      if (claim != null) 'authClaim': claim(),
+      if (nonce != null && proof != null) 'authProof': proof(nonce),
+    }));
   }
 
   @override
@@ -267,6 +310,7 @@ class WebSocketSignaling implements SignalingClient {
     try {
       _channel!.sink.add(jsonEncode({
         'type': 'signal',
+        'v': 1,
         'from': _deviceId,
         'to': toDeviceId,
         'data': message,
