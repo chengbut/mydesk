@@ -11,6 +11,11 @@
 
   Re-running this script is safe: it replaces the previous task/shortcut.
 
+  TLS note: server.py serves wss instead of ws when both environment
+  variables MYDESK_TLS_CERT and MYDESK_TLS_KEY are set for the server
+  process (e.g. via setx for the user). Without them it serves plaintext
+  ws and prints a warning - prefer running it over Tailscale/LAN only.
+
 .PARAMETER Port
   TCP port for the signaling server. Default 8080 (must match the app).
 
