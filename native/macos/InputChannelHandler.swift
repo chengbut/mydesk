@@ -244,7 +244,7 @@ enum InputInjector {
             deltaX = deltaX.rounded()
             if deltaY == 0 && deltaX == 0 { return false }
             let wheel = CGEvent(
-                scrollWheelEventSource: nil, units: .line, wheelCount: 2,
+                scrollWheelEvent2Source: nil, units: .line, wheelCount: 2,
                 wheel1: Int32(deltaY), wheel2: Int32(deltaX), wheel3: 0)
             wheel?.flags = flags
             post(wheel)

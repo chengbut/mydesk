@@ -10,7 +10,7 @@
 - 主 App：`InputChannelHandler.swift` 用 CGEvent 实现注入
   （`CGEvent(mouseEventSource:...)` 鼠标事件、
   `CGEvent(keyboardEventSource:...)` 键盘事件、
-  `CGEvent(scrollWheelEventSource:...)` 滚轮、文本走
+  `CGEvent(scrollWheelEvent2Source:...)` 滚轮、文本走
   `keyboardSetUnicodeString` 逐 UTF-16 码元输入），事件投递到
   `.cghidEventTap`；修饰键由事件的 `flags` 承载。
   vk（Windows 虚拟键码）与键名都映射到 macOS ANSI 键码；
@@ -56,7 +56,7 @@ macOS 上向其他 App 注入合成事件必须有辅助功能权限，未授权
    脚本会报错退出，届时改从 AppDelegate 注册（参考
    `native/ios/inject_ios.py` 的 AppDelegate 补法）。
 2. Swift 编译：`InputChannelHandler.swift` 的 CGEvent API 用法
-   （`CGEvent(scrollWheelEventSource:units:wheelCount:...)`、
+   （`CGEvent(scrollWheelEvent2Source:units:wheelCount:...)`、
    `keyboardSetUnicodeString` 等）在当前 Xcode/SDK 下能否一次通过。
 3. 授权后实测：点击/拖动/滚轮方向（line 单位正值向上滚、与
    「自然滚动」设置是否互相影响）、修饰键组合（如 Cmd+C）、
