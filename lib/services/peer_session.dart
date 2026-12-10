@@ -6,12 +6,16 @@ import 'dart:typed_data' show Uint8List;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 
+import 'package:path_provider/path_provider.dart';
+
 import 'clipboard_sync.dart';
+import 'connection_history.dart';
 import 'diary_log.dart';
 import 'device_identity.dart';
 import 'file_transfer.dart';
 import 'input_injector.dart';
 import 'quality_settings.dart';
+import 'screen_broadcast.dart';
 import 'signaling.dart';
 
 enum SessionState { idle, connecting, authenticating, connected, failed }
@@ -31,6 +35,13 @@ class PeerSession extends ChangeNotifier {
     this.turnUrl = '',
     this.turnUsername = '',
     this.turnCredential = '',
+    this.unattendedAccess = false,
+    this.allowControl = true,
+    this.allowFiles = true,
+    this.audioEnabled = false,
+    this.adaptiveBitrate = true,
+    this.onConsentRequest,
+    this.onFileAcceptRequest,
   }) {
     clipboardSync = ClipboardSyncService(
       send: (message) => _sendControl(message),
@@ -41,6 +52,13 @@ class PeerSession extends ChangeNotifier {
       send: (message) => _sendFileMessage(message),
       enabled: false,
       bufferedAmount: () => _fileBufferedAmount,
+      shouldAccept: (name, size) async {
+        // 接收确认：UI 提供了回调就弹窗问用户，没提供则按 allowFiles
+        // 默认接受（已鉴权前提下）。
+        final ask = onFileAcceptRequest;
+        if (ask != null) return ask(name, size);
+        return allowFiles;
+      },
       onProgress: _onFileProgress,
       onFileReceived: (file) => unawaited(_saveReceivedFile(file)),
       onError: (reason) => _setNotice(reason),
@@ -50,10 +68,49 @@ class PeerSession extends ChangeNotifier {
   final DeviceIdentity identity;
   final SignalingClient signaling;
 
-  /// TURN 中继配置位（打洞失败时兜底），留空则只用 STUN 直连。
+  /// TURN 中继配置（打洞失败时兜底），留空则只用 STUN 直连。
+  /// 由设置页经 AppSettings 传入，支持 turn:/turns: 地址。
   final String turnUrl;
   final String turnUsername;
   final String turnCredential;
+
+  /// 无人值守：true 时密码对了直接连入；false 时被控端每次都要
+  /// 在确认弹窗里点“接受”（经 [onConsentRequest] 回调问 UI）。
+  final bool unattendedAccess;
+
+  /// 被控默认权限：可控 / 可收发文件。剪贴板用 [clipboardEnabled]。
+  final bool allowControl;
+  final bool allowFiles;
+
+  /// 共享时带系统声音（平台支持时才有效）。
+  final bool audioEnabled;
+
+  /// 按网络统计自动升降画质档位。
+  final bool adaptiveBitrate;
+
+  /// 被控端连接确认回调：返回 true 才开始共享。
+  /// 无人值守开或回调为空时不询问。
+  final Future<bool> Function(String remoteId)? onConsentRequest;
+
+  /// 收到文件前的确认回调（文件名、字节数）。
+  final Future<bool> Function(String name, int size)? onFileAcceptRequest;
+
+  /// 聊天消息到达回调（主控/被控双向，UI 展示）。
+  void Function(String text, bool fromRemote)? onChatMessage;
+
+  /// 在线探测回应回调（设备列表显示在线状态）。
+  void Function(String deviceId, bool online)? onPresenceChanged;
+
+  /// 探测某设备是否在线（对方在线会回 presence 帧）。
+  void queryPresence(String deviceId) {
+    if (signalingState == SignalingConnectionState.connected) {
+      signaling.send(deviceId, {'kind': 'presence_query', 'v': 1});
+    }
+  }
+
+  /// 会话中权限可临时改（被控端）：关控制即刻停止注入。
+  bool sessionAllowControl = true;
+  bool sessionAllowFiles = true;
 
   SessionState state = SessionState.idle;
   String statusText = '未连接';
@@ -73,6 +130,31 @@ class PeerSession extends ChangeNotifier {
 
   /// 最近一次收到的文件落盘路径（无文件时为空）。
   String lastReceivedFilePath = '';
+
+  /// 连接质量（getStats 轮询，UI 顶栏展示）：延迟毫秒 / 码率 kbps /
+  /// 帧率 / 远端画面宽高。未连接时为 0。
+  int statsRttMs = 0;
+  int statsBitrateKbps = 0;
+  double statsFps = 0;
+  int statsWidth = 0;
+  int statsHeight = 0;
+
+  String get statsText {
+    if (state != SessionState.connected) return '';
+    final parts = <String>[
+      if (statsRttMs > 0) '延迟 ${statsRttMs}ms',
+      if (statsBitrateKbps > 0) '码率 ${statsBitrateKbps}kbps',
+      if (statsFps > 0) '帧率 ${statsFps.toStringAsFixed(0)}',
+      if (statsWidth > 0) '$statsWidth×$statsHeight',
+    ];
+    return parts.join(' · ');
+  }
+
+  /// 聊天记录（本会话内，UI 展示）：每条是 (文本, 是否对方发的)。
+  final List<({String text, bool fromRemote})> chatLog = [];
+
+  /// 被控端要共享的显示器源 id（多显示器切换，空 = 第一块屏）。
+  String selectedSourceId = '';
 
   late final ClipboardSyncService clipboardSync;
   late final FileTransferService fileTransfer;
@@ -99,10 +181,29 @@ class PeerSession extends ChangeNotifier {
   Timer? _connectTimer;
   int _lastFileProgressPercent = -1;
 
+  // 防爆破（被控端）：密码连错计数，达到上限锁定一段时间。
+  int _authFailures = 0;
+  DateTime? _authLockUntil;
+
+  bool get _authLocked =>
+      _authLockUntil != null && DateTime.now().isBefore(_authLockUntil!);
+
+  // 断线恢复：ICE disconnected 宽限计时器 + 整场自动重连只试一次。
+  Timer? _iceGraceTimer;
+  Timer? _statsTimer;
+  bool _autoReconnectTried = false;
+  int _statsLastBytes = 0;
+  DateTime? _statsLastAt;
+  int _goodStatsStreak = 0;
+
   bool get isDesktop =>
       !kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux);
 
   bool get isAuthenticated => _authenticated;
+
+  /// 本次会话本机是否被控端、对方设备号（首页会话指示/断开按钮用）。
+  bool get isHostRole => _isHost;
+  String get remoteId => _remoteId;
 
   String get signalingStatusText => switch (signalingState) {
         SignalingConnectionState.connected => '信令已连接',
@@ -112,13 +213,21 @@ class PeerSession extends ChangeNotifier {
 
   Map<String, dynamic> get _iceServers => {
         'iceServers': [
-          {'urls': 'stun:stun.l.google.com:19302'},
-          if (turnUrl.isNotEmpty)
-            {
-              'urls': turnUrl,
-              'username': turnUsername,
-              'credential': turnCredential,
-            },
+          {
+            'urls': [
+              'stun:stun.l.google.com:19302',
+              'stun:stun1.l.google.com:19302',
+              'stun:stun.cloudflare.com:3478',
+            ],
+          },
+          // TURN 支持逗号分隔多个地址（turn:/turns: 混排）。
+          for (final url in turnUrl.split(','))
+            if (url.trim().isNotEmpty)
+              {
+                'urls': url.trim(),
+                'username': turnUsername,
+                'credential': turnCredential,
+              },
         ],
       };
 
@@ -193,6 +302,7 @@ class PeerSession extends ChangeNotifier {
     pc.onIceCandidate = (candidate) {
       signaling.send(_remoteId, {
         'kind': 'ice',
+        'v': 1,
         'candidate': candidate.toMap(),
       });
     };
@@ -205,9 +315,36 @@ class PeerSession extends ChangeNotifier {
     pc.onConnectionState = (s) {
       if (s == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
         DiaryLog.instance.add('WebRTC连接失败');
+        _iceGraceTimer?.cancel();
+        _stopStats();
+        if (!_isHost &&
+            !_autoReconnectTried &&
+            _remoteId.isNotEmpty &&
+            state != SessionState.idle) {
+          // 主控端自动重连一次（重新走信令+鉴权），省得用户手点。
+          _autoReconnectTried = true;
+          _setState(SessionState.connecting, '连接失败，自动重连一次…');
+          unawaited(connectTo(_remoteId, _remotePassword));
+          return;
+        }
         DiaryLog.instance.autoUpload('WebRTC失败');
         _setState(SessionState.failed, 'P2P 连接失败，可能需要 TURN 中继');
+      } else if (s ==
+          RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
+        // 抖动宽限：先提示、10 秒内自愈就不拆会话；超时尝试 ICE restart。
+        _setState(SessionState.connected, '连接中断，等待恢复…');
+        _iceGraceTimer?.cancel();
+        _iceGraceTimer = Timer(const Duration(seconds: 10), () {
+          unawaited(_tryIceRestart());
+        });
       } else if (s == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+        _iceGraceTimer?.cancel();
+        _autoReconnectTried = false;
+        if (state == SessionState.connected) {
+          _setState(
+              SessionState.connected, _isHost ? '已连接，正在共享屏幕' : '已连接，正在观看');
+        }
+        _startStats();
         // 协商完成后编码参数才稳定，再补设一次（共享前设的可能被拒）。
         final sender = _videoSender;
         if (sender != null) {
@@ -226,6 +363,134 @@ class PeerSession extends ChangeNotifier {
       }
     };
     return pc;
+  }
+
+  /// ICE restart：保住 PeerConnection 重新收集候选，画面/通道不拆。
+  Future<void> _tryIceRestart() async {
+    final pc = _pc;
+    if (pc == null || _disposed) return;
+    try {
+      DiaryLog.instance.add('尝试 ICE restart');
+      final offer = await pc.createOffer({'iceRestart': true});
+      await pc.setLocalDescription(offer);
+      signaling
+          .send(_remoteId, {'kind': 'offer', 'v': 1, 'sdp': offer.toMap()});
+      _setState(SessionState.connected, '连接中断，正在尝试恢复…');
+    } catch (e) {
+      DiaryLog.instance.add('ICE restart 失败 $e');
+    }
+  }
+
+  void _startStats() {
+    _statsTimer?.cancel();
+    _statsLastBytes = 0;
+    _statsLastAt = null;
+    _statsTimer =
+        Timer.periodic(const Duration(seconds: 2), (_) => _pollStats());
+  }
+
+  void _stopStats() {
+    _statsTimer?.cancel();
+    _statsTimer = null;
+    statsRttMs = 0;
+    statsBitrateKbps = 0;
+    statsFps = 0;
+  }
+
+  /// 轮询 getStats：candidate-pair 取 RTT，视频入/出流取码率与帧率。
+  /// 各平台 stats 字段不完全一致，全部防御式解析，拿不到就跳过本轮。
+  Future<void> _pollStats() async {
+    final pc = _pc;
+    if (pc == null || _disposed) return;
+    try {
+      final report = await pc.getStats();
+      var bytes = 0;
+      var isVideoBytes = false;
+      for (final stat in report) {
+        final values = stat.values;
+        if (stat.type == 'candidate-pair') {
+          final rtt = values['currentRoundTripTime'];
+          if (rtt is num && rtt > 0) statsRttMs = (rtt * 1000).round();
+        } else if (stat.type == 'inbound-rtp' || stat.type == 'outbound-rtp') {
+          if ('${values['kind'] ?? values['mediaType'] ?? 'video'}' ==
+              'video') {
+            final b = values['bytesReceived'] ?? values['bytesSent'];
+            if (b is num) {
+              bytes = b.toInt();
+              isVideoBytes = true;
+            }
+            final fps = values['framesPerSecond'];
+            if (fps is num) statsFps = fps.toDouble();
+          }
+        } else if (stat.type == 'track' || stat.type == 'media-source') {
+          final w = values['frameWidth'];
+          final h = values['frameHeight'];
+          if (w is num && h is num && w > 0) {
+            statsWidth = w.toInt();
+            statsHeight = h.toInt();
+          }
+        }
+      }
+      final rendererWidth = remoteRenderer.videoWidth;
+      if (rendererWidth > 0) {
+        statsWidth = rendererWidth;
+        statsHeight = remoteRenderer.videoHeight;
+      }
+      if (isVideoBytes && _statsLastAt != null) {
+        final seconds =
+            DateTime.now().difference(_statsLastAt!).inMilliseconds / 1000;
+        if (seconds > 0 && bytes >= _statsLastBytes) {
+          statsBitrateKbps =
+              ((bytes - _statsLastBytes) * 8 / seconds / 1000).round();
+        }
+      }
+      if (isVideoBytes) {
+        _statsLastBytes = bytes;
+        _statsLastAt = DateTime.now();
+      }
+      _applyAdaptiveBitrate();
+      _notify();
+    } catch (_) {
+      // stats 拿不到不影响会话。
+    }
+  }
+
+  /// 自适应码率（被控发送端）：延迟高就降一档保流畅，
+  /// 持续良好才升一档，避免来回跳。
+  void _applyAdaptiveBitrate() {
+    if (!adaptiveBitrate || !_isHost || _videoSender == null) return;
+    const order = [
+      QualityPreset.smooth,
+      QualityPreset.balanced,
+      QualityPreset.hd,
+    ];
+    final index = order.indexOf(qualityPreset);
+    if (statsRttMs > 400 && index > 0) {
+      _goodStatsStreak = 0;
+      unawaited(_applyEncodingParameters(_videoSender!, order[index - 1]));
+      qualityPreset = order[index - 1];
+      DiaryLog.instance.add('自适应降档到 ${qualityPreset.label}');
+    } else if (statsRttMs > 0 && statsRttMs < 150) {
+      _goodStatsStreak++;
+      if (_goodStatsStreak >= 5 && index < order.length - 1) {
+        _goodStatsStreak = 0;
+        qualityPreset = order[index + 1];
+        unawaited(_applyEncodingParameters(_videoSender!, qualityPreset));
+        DiaryLog.instance.add('自适应升档到 ${qualityPreset.label}');
+      }
+    } else {
+      _goodStatsStreak = 0;
+    }
+  }
+
+  /// 多显示器：枚举本机屏幕源（桌面端），供被控端切换共享哪块屏。
+  Future<List<DesktopCapturerSource>> listScreens() async {
+    if (!isDesktop) return const [];
+    try {
+      return await desktopCapturer.getSources(types: [SourceType.Screen]);
+    } catch (_) {
+      return const [];
+    }
   }
 
   /// 主控端：输入对方设备号 + 密码发起连接。
@@ -260,7 +525,7 @@ class PeerSession extends ChangeNotifier {
     );
     final offer = await _pc!.createOffer();
     await _pc!.setLocalDescription(offer);
-    signaling.send(_remoteId, {'kind': 'offer', 'sdp': offer.toMap()});
+    signaling.send(_remoteId, {'kind': 'offer', 'v': 1, 'sdp': offer.toMap()});
     _connectTimer?.cancel();
     _connectTimer = Timer(const Duration(seconds: 25), () {
       if (!_authenticated && state != SessionState.connected) {
@@ -276,10 +541,27 @@ class PeerSession extends ChangeNotifier {
     final from = msg['from'] as String? ?? '';
     try {
       DiaryLog.instance.add('收到信令 $kind from=$from');
+      // 会话进行中只认当前对端的后续信令，防第三个设备注入 answer/ICE
+      // 干扰现有连接（新 offer 是新连接请求，单独在 offer 分支处理）。
+      if (_pc != null && from != _remoteId && kind != 'offer') return;
       switch (kind) {
         case 'peer_offline':
           _setState(SessionState.failed, '对方不在线（未注册到信令服务器）');
           DiaryLog.instance.autoUpload('对方不在线');
+          break;
+        case 'bye':
+          // 对端主动挂断：拆本地资源回在线待机，不必等连接状态超时。
+          if (from == _remoteId) {
+            await _teardownPeer();
+            _setState(SessionState.idle, '对方已断开，在线等待连接');
+          }
+          break;
+        case 'presence_query':
+          // 在线探测：回一个 presence 帧让对方设备列表显示在线。
+          signaling.send(from, {'kind': 'presence', 'v': 1});
+          break;
+        case 'presence':
+          onPresenceChanged?.call(from, true);
           break;
         case 'offer':
           // 被控端收到连接请求；主控端收到被控端共享画面后的重协商 offer。
@@ -299,7 +581,8 @@ class PeerSession extends ChangeNotifier {
           await _flushIce();
           final answer = await _pc!.createAnswer();
           await _pc!.setLocalDescription(answer);
-          signaling.send(_remoteId, {'kind': 'answer', 'sdp': answer.toMap()});
+          signaling.send(
+              _remoteId, {'kind': 'answer', 'v': 1, 'sdp': answer.toMap()});
           break;
         case 'answer':
           final sdp = msg['sdp'] as Map<String, dynamic>;
@@ -336,7 +619,9 @@ class PeerSession extends ChangeNotifier {
     final queued = List<RTCIceCandidate>.from(_pendingIce);
     _pendingIce.clear();
     for (final c in queued) {
-      try { await pc.addCandidate(c); } catch (_) {}
+      try {
+        await pc.addCandidate(c);
+      } catch (_) {}
     }
     if (queued.isNotEmpty) DiaryLog.instance.add('ICE补加 ${queued.length}');
   }
@@ -411,48 +696,146 @@ class PeerSession extends ChangeNotifier {
           _setState(SessionState.authenticating, '密码校验中…');
           break;
         case 'auth':
+          if (_authLocked) {
+            _sendOn(
+              channel,
+              RTCDataChannelMessage(jsonEncode({
+                'type': 'auth_result',
+                'ok': false,
+                'reason': '密码错误次数过多，被控端已临时锁定，请稍后再试',
+              })),
+            );
+            await hangUp(
+              endState: SessionState.idle,
+              endText: '已锁定：拒绝 ${_remoteId} 的连接',
+            );
+            break;
+          }
           final ok = identity.verifyResponse(
             _challenge,
             data['response'] as String,
           );
-          _sendOn(
-            channel,
-            RTCDataChannelMessage(
-              jsonEncode({'type': 'auth_result', 'ok': ok}),
-            ),
-          );
-          if (ok) {
-            _setState(SessionState.connected, '校验通过，开始共享屏幕');
-            await _onAuthenticated();
-            await _startSharing();
-          } else {
+          if (!ok) {
+            // 防爆破：连错递增延迟，5 次锁定 60 秒。
+            _authFailures++;
+            unawaited(ConnectionHistory.record(
+              remoteId: _remoteId,
+              role: 'host',
+              result: '密码错误（第 $_authFailures 次）',
+            ));
+            if (_authFailures >= 5) {
+              _authLockUntil = DateTime.now().add(const Duration(seconds: 60));
+              _authFailures = 0;
+              DiaryLog.instance.add('密码连错 5 次，锁定 60 秒');
+            } else {
+              await Future<void>.delayed(
+                Duration(milliseconds: 300 * _authFailures),
+              );
+            }
+            _sendOn(
+              channel,
+              RTCDataChannelMessage(
+                jsonEncode({'type': 'auth_result', 'ok': false}),
+              ),
+            );
             await hangUp(
               endState: SessionState.failed,
               endText: '密码错误，已拒绝连接',
             );
+            break;
           }
+          _authFailures = 0;
+          // 连接确认：非无人值守时，被控端弹窗同意了才共享。
+          final consent = onConsentRequest;
+          if (!unattendedAccess && consent != null) {
+            _setState(SessionState.authenticating, '等待本机确认连接…');
+            final accepted = await consent(_remoteId);
+            if (!accepted) {
+              _sendOn(
+                channel,
+                RTCDataChannelMessage(jsonEncode({
+                  'type': 'auth_result',
+                  'ok': false,
+                  'reason': '被控端拒绝了连接',
+                })),
+              );
+              unawaited(ConnectionHistory.record(
+                remoteId: _remoteId,
+                role: 'host',
+                result: '已拒绝连接',
+              ));
+              await hangUp(
+                endState: SessionState.idle,
+                endText: '已拒绝 ${_remoteId} 的连接',
+              );
+              break;
+            }
+          }
+          _sendOn(
+            channel,
+            RTCDataChannelMessage(
+              jsonEncode({'type': 'auth_result', 'ok': true}),
+            ),
+          );
+          _setState(SessionState.connected, '校验通过，开始共享屏幕');
+          unawaited(ConnectionHistory.record(
+            remoteId: _remoteId,
+            role: 'host',
+            result: '已连接',
+          ));
+          await _onAuthenticated();
+          await _checkAndroidControlReady();
+          await _startSharing();
           break;
         case 'auth_result':
           if (data['ok'] == true) {
             _setState(SessionState.connected, '校验通过，等待画面…');
+            unawaited(ConnectionHistory.record(
+              remoteId: _remoteId,
+              role: 'viewer',
+              result: '已连接',
+            ));
             await _onAuthenticated();
           } else {
             await hangUp(
               endState: SessionState.failed,
-              endText: '密码错误',
+              endText: '${data['reason'] ?? '密码错误'}',
             );
           }
           break;
+        case 'chat':
+          if (_authenticated) {
+            final text = '${data['text'] ?? ''}';
+            if (text.isNotEmpty) {
+              chatLog.add((text: text, fromRemote: true));
+              onChatMessage?.call(text, true);
+              _notify();
+            }
+          }
+          break;
+        case 'host_notice':
+          // 被控端发来的说明（如未开无障碍只能看不能控），主控端展示。
+          if (_authenticated) _setNotice('${data['message'] ?? ''}');
+          break;
+        case 'input_error':
+          if (_authenticated) _setNotice('${data['message'] ?? '对方注入失败'}');
+          break;
         case 'clipboard':
+        case 'clipboard_image':
           // 未鉴权不许写本机剪贴板。
           if (_authenticated) await clipboardSync.handleMessage(data);
           break;
         case 'input':
-          // 未鉴权不许注入输入。
-          if (_authenticated) {
-            await InputInjector().inject(
+          // 未鉴权、或被控端关了“允许控制”时不许注入输入。
+          if (_authenticated && allowControl && sessionAllowControl) {
+            final error = await InputInjector().inject(
               (data['event'] as Map).cast<String, dynamic>(),
             );
+            if (error != null) {
+              // 失败原因回传主控端，不再静默吞掉。
+              _sendControl({'type': 'input_error', 'message': error});
+              _setNotice(error);
+            }
           }
           break;
       }
@@ -463,8 +846,37 @@ class PeerSession extends ChangeNotifier {
   Future<void> _onAuthenticated() async {
     _connectTimer?.cancel();
     _authenticated = true;
-    fileTransfer.enabled = true;
+    fileTransfer.enabled = allowFiles && sessionAllowFiles;
     if (clipboardEnabled) await clipboardSync.start();
+  }
+
+  /// Android 被控：无障碍没开就只能看不能控，第一时间告诉两端，
+  /// 不再让用户对着“点不动”的画面猜。
+  Future<void> _checkAndroidControlReady() async {
+    if (kIsWeb || !Platform.isAndroid) return;
+    final enabled = await InputInjector().isAccessibilityEnabled();
+    if (!enabled) {
+      const message = '被控端未启用 mydesk 无障碍服务，暂时只能看不能控';
+      _setNotice(message);
+      _sendControl({'type': 'host_notice', 'message': message});
+    }
+  }
+
+  /// 打开本机无障碍设置页（Android 被控端 UI 按钮调用）。
+  Future<void> openAccessibilitySettings() =>
+      InputInjector().openAccessibilitySettings();
+
+  Future<bool> isAccessibilityEnabled() =>
+      InputInjector().isAccessibilityEnabled();
+
+  /// 发送聊天消息（走 control 通道，需已鉴权）。
+  void sendChat(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || !_authenticated) return;
+    if (_sendControl({'type': 'chat', 'text': trimmed, 'v': 1})) {
+      chatLog.add((text: trimmed, fromRemote: false));
+      _notify();
+    }
   }
 
   void _onFileProgress(FileTransferProgress progress) {
@@ -478,13 +890,19 @@ class PeerSession extends ChangeNotifier {
     if (percent >= 100) _lastFileProgressPercent = -1;
   }
 
-  /// 收到文件落盘。工程暂无 path_provider 依赖（本批不改 pubspec），
-  /// 先落系统临时目录 mydesk_received/ 并在 UI 明示路径；
-  /// 后续加 path_provider 后改下载/文档目录。
+  /// 收到文件落盘：优先下载目录，其次文档目录，都拿不到才退临时目录，
+  /// 统一放 mydesk 子目录，路径在 UI 明示并可定位。
   Future<void> _saveReceivedFile(ReceivedFile file) async {
     try {
+      Directory? base;
+      try {
+        base = await getDownloadsDirectory();
+      } catch (_) {
+        base = null;
+      }
+      base ??= await getApplicationDocumentsDirectory();
       final dir = Directory(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}mydesk_received',
+        '${base.path}${Platform.pathSeparator}mydesk',
       );
       await dir.create(recursive: true);
       var target = File('${dir.path}${Platform.pathSeparator}${file.name}');
@@ -512,10 +930,18 @@ class PeerSession extends ChangeNotifier {
     final pc = _pc;
     if (pc == null) return;
     try {
+      // iOS 必须先由用户在系统广播面板里启动 ReplayKit 广播扩展，
+      // getDisplayMedia 才有可能拿到画面；选择器都拉不起来就明示失败，
+      // 不假装在共享。
+      if (!kIsWeb && Platform.isIOS) {
+        final pickerShown = await ScreenBroadcast.instance.startBroadcast();
+        if (!pickerShown) {
+          _setState(SessionState.failed, 'iOS 屏幕广播未启动：系统广播选择器不可用');
+          return;
+        }
+      }
       qualityPreset = await QualitySettings.load();
-      _localStream = await navigator.mediaDevices.getDisplayMedia(
-        qualityPreset.displayMediaConstraints,
-      );
+      _localStream = await _captureDisplay();
       // 等授权期间已挂断：停掉刚拿到的流，不往已关闭的 pc 上加轨道。
       if (_pc != pc) {
         for (final track in _localStream!.getTracks()) {
@@ -534,10 +960,35 @@ class PeerSession extends ChangeNotifier {
       }
       final offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      signaling.send(_remoteId, {'kind': 'offer', 'sdp': offer.toMap()});
+      signaling
+          .send(_remoteId, {'kind': 'offer', 'v': 1, 'sdp': offer.toMap()});
     } catch (e) {
       _setState(SessionState.failed, '屏幕共享启动失败：$e');
     }
+  }
+
+  /// 采集屏幕：桌面多显示器按 [selectedSourceId] 选源；
+  /// 开了声音先按带音频采集，平台不支持时自动退回无声，不整场失败。
+  Future<MediaStream> _captureDisplay() async {
+    final constraints = qualityPreset.displayMediaConstraints;
+    if (isDesktop && selectedSourceId.isNotEmpty) {
+      final video = Map<String, dynamic>.from(
+        constraints['video'] as Map,
+      );
+      video['deviceId'] = selectedSourceId;
+      constraints['video'] = video;
+    }
+    if (audioEnabled) {
+      final withAudio = Map<String, dynamic>.from(constraints);
+      withAudio['audio'] = true;
+      try {
+        return await navigator.mediaDevices.getDisplayMedia(withAudio);
+      } catch (_) {
+        // 多数桌面平台 getDisplayMedia 不给系统声，退回无声继续。
+        DiaryLog.instance.add('带音频采集失败，退回无声共享');
+      }
+    }
+    return navigator.mediaDevices.getDisplayMedia(constraints);
   }
 
   /// 把画质档位的编码参数填进 sender 的 encodings[0]。
@@ -569,6 +1020,8 @@ class PeerSession extends ChangeNotifier {
   /// 释放本次会话的 peer 资源；信令保持在线，可继续被连/再连。
   Future<void> _teardownPeer() async {
     _connectTimer?.cancel();
+    _iceGraceTimer?.cancel();
+    _stopStats();
     _remoteDescriptionSet = false;
     _pendingIce.clear();
     clipboardSync.stop();
@@ -629,6 +1082,22 @@ class PeerSession extends ChangeNotifier {
     SessionState endState = SessionState.idle,
     String endText = '已断开',
   }) async {
+    // 先通知对端再拆本地，让对方立刻回到待机而不是等超时。
+    if (_remoteId.isNotEmpty &&
+        signalingState == SignalingConnectionState.connected) {
+      try {
+        signaling.send(_remoteId, {'kind': 'bye', 'v': 1});
+      } catch (_) {
+        // 信令发不出去不阻塞本地挂断。
+      }
+      if (_authenticated) {
+        unawaited(ConnectionHistory.record(
+          remoteId: _remoteId,
+          role: _isHost ? 'host' : 'viewer',
+          result: '已断开',
+        ));
+      }
+    }
     await _teardownPeer();
     _setState(endState, endText);
   }
