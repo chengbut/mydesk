@@ -341,6 +341,38 @@ bool InjectText(const std::string& utf8) {
   return SendInputs(&inputs);
 }
 
+// Parses the optional "modifiers" list (["ctrl","alt","shift","meta"])
+// into virtual-key codes, in caller-given order.
+std::vector<WORD> ModifierVks(const EncodableMap& event) {
+  std::vector<WORD> mods;
+  const EncodableValue* value = Find(event, "modifiers");
+  if (value == nullptr) {
+    return mods;
+  }
+  const flutter::EncodableList* list =
+      std::get_if<flutter::EncodableList>(value);
+  if (list == nullptr) {
+    return mods;
+  }
+  for (const EncodableValue& item : *list) {
+    const std::string* name = std::get_if<std::string>(&item);
+    if (name == nullptr) {
+      continue;
+    }
+    std::string lower = ToLower(*name);
+    if (lower == "ctrl" || lower == "control") {
+      mods.push_back(VK_CONTROL);
+    } else if (lower == "alt") {
+      mods.push_back(VK_MENU);
+    } else if (lower == "shift") {
+      mods.push_back(VK_SHIFT);
+    } else if (lower == "meta" || lower == "win" || lower == "super") {
+      mods.push_back(VK_LWIN);
+    }
+  }
+  return mods;
+}
+
 bool InjectKey(const EncodableMap& event, const std::string& type) {
   std::string text;
   if (GetString(event, "text", &text) && !text.empty()) {
@@ -359,12 +391,22 @@ bool InjectKey(const EncodableMap& event, const std::string& type) {
     return false;
   }
 
+  // Combination keys: modifiers go down before the main key and come
+  // back up after it (reverse order), all in one SendInput batch so the
+  // target app sees a genuine chord (Ctrl+C, Alt+Tab, Win+D, ...).
+  const std::vector<WORD> mods = ModifierVks(event);
   std::vector<INPUT> inputs;
   if (type == "down" || type == "press") {
+    for (WORD mod : mods) {
+      inputs.push_back(KeyInput(mod, true));
+    }
     inputs.push_back(KeyInput(vk, true));
   }
   if (type == "up" || type == "press") {
     inputs.push_back(KeyInput(vk, false));
+    for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
+      inputs.push_back(KeyInput(*it, false));
+    }
   }
   if (inputs.empty()) {
     return false;
