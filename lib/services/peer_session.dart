@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io' show Directory, File, Platform;
-import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -707,7 +706,7 @@ class PeerSession extends ChangeNotifier {
             );
             await hangUp(
               endState: SessionState.idle,
-              endText: '已锁定：拒绝 ${_remoteId} 的连接',
+              endText: '已锁定：拒绝 $_remoteId 的连接',
             );
             break;
           }
@@ -766,7 +765,7 @@ class PeerSession extends ChangeNotifier {
               ));
               await hangUp(
                 endState: SessionState.idle,
-                endText: '已拒绝 ${_remoteId} 的连接',
+                endText: '已拒绝 $_remoteId 的连接',
               );
               break;
             }
