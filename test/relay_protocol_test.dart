@@ -102,4 +102,16 @@ void main() {
     expect(floor.$1, 800);
     expect(floor.$2, greaterThanOrEqualTo(38));
   });
+
+  test('seq resync: stale gap accepts restarted seq (0.2.4 host)', () {
+    // 已收 seq=30，被控重新鉴权后 seq 从 1 重来。
+    expect(shouldAcceptRelayFrame(seq: 1, lastAcceptedSeq: 30,
+        sinceLastFrame: const Duration(seconds: 1)), isFalse);
+    expect(shouldAcceptRelayFrame(seq: 1, lastAcceptedSeq: 30,
+        sinceLastFrame: const Duration(seconds: 7)), isTrue);
+    expect(shouldAcceptRelayFrame(seq: 1, lastAcceptedSeq: 30,
+        sinceLastFrame: null), isTrue);
+    expect(shouldAcceptRelayFrame(seq: 31, lastAcceptedSeq: 30,
+        sinceLastFrame: const Duration(seconds: 1)), isTrue);
+  });
 }

@@ -38,7 +38,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.5';
+const kAppVersion = '0.2.6';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -3294,19 +3294,25 @@ class _RemotePageState extends State<RemotePage> {
                 animation: session,
                 builder: (_, __) {
                   final frame = session.relayFrame;
-                  if (session.relayMode && frame != null) {
-                    return Image.memory(
-                      frame,
-                      fit: BoxFit.contain,
-                      gaplessPlayback: true,
-                      width: constraints.maxWidth,
-                      height: constraints.maxHeight,
-                    );
-                  }
-                  return RTCVideoView(
-                    session.remoteRenderer,
-                    objectFit:
-                        RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                  // RTCVideoView 常驻底层不卸载，中继帧盖上层：
+                  // 模式切换不闪黑，冻结回中继瞬间显示保留帧。
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      RTCVideoView(
+                        session.remoteRenderer,
+                        objectFit:
+                            RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                      ),
+                      if (session.relayMode && frame != null)
+                        Image.memory(
+                          frame,
+                          fit: BoxFit.contain,
+                          gaplessPlayback: true,
+                          width: constraints.maxWidth,
+                          height: constraints.maxHeight,
+                        ),
+                    ],
                   );
                 },
               );
@@ -3412,8 +3418,10 @@ class _RemotePageState extends State<RemotePage> {
         AnimatedBuilder(
           animation: session,
           builder: (_, __) {
-            final hasPicture = session.remoteRenderer.videoWidth != 0 ||
-                (session.relayMode && session.relayFrame != null);
+            final hasPicture = session.directPictureLive ||
+                (session.relayMode &&
+                    session.relayFrame != null &&
+                    session.relayPictureLive);
             if (session.state == SessionState.connected && hasPicture) {
               return const SizedBox.shrink();
             }

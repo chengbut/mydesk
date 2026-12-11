@@ -231,6 +231,27 @@ class PeerSession extends ChangeNotifier {
   /// 直连真出帧证据：renderer 宽>0，或 getStats 的 framesDecoded 在涨。
   bool _directVideoSeen = false;
   bool _directStatsSeen = false;
+
+  /// 直连试用期（probation）：单帧证据绝不许停中继。0.2.5 真机
+  /// 「闪一下然后没了」就是一个关键帧触发 relay_stop+UI 切到黑的
+  /// RTCVideoView。必须持续出帧（连续 5 次 1 秒轮询每秒 >=3 帧、
+  /// 累计 >=50 帧）才许停中继；试用期内中继帧照常显示。
+  int _directStreakPolls = 0;
+  int _directStreakStartDecoded = 0;
+  DateTime? _directStreakSince;
+  bool _relayStoppedForDirect = false;
+
+  bool get _directProbationPassed =>
+      _directStreakPolls >= 5 &&
+      _directStreakSince != null &&
+      DateTime.now().difference(_directStreakSince!) >=
+          const Duration(seconds: 5) &&
+      _lastFramesDecoded - _directStreakStartDecoded >= 50;
+
+  void _clearDirectStreak() {
+    _directStreakPolls = 0;
+    _directStreakSince = null;
+  }
   int _lastFramesDecoded = 0;
   int _lastFramesEncoded = 0;
   DateTime? _lastDirectFrameAt;
@@ -394,6 +415,8 @@ class PeerSession extends ChangeNotifier {
           'onTrack kind=${event.track.kind} streams=${event.streams.length} '
           'renderer宽=${remoteRenderer.videoWidth}');
       if (event.streams.isNotEmpty) {
+        // 轨道被替换=旧直连证据失效，试用期重新计。
+        _clearDirectStreak();
         remoteRenderer.srcObject = event.streams.first;
         if (!relayMode) {
           _setState(
@@ -431,6 +454,7 @@ class PeerSession extends ChangeNotifier {
       } else if (s ==
           RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
         // 抖动宽限：先提示、10 秒内自愈就不拆会话；超时尝试 ICE restart。
+        _clearDirectStreak();
         _setState(SessionState.connected, '连接中断，等待恢复…');
         _iceGraceTimer?.cancel();
         _iceGraceTimer = Timer(const Duration(seconds: 10), () {
@@ -487,7 +511,7 @@ class PeerSession extends ChangeNotifier {
     _statsLastBytes = 0;
     _statsLastAt = null;
     _statsTimer =
-        Timer.periodic(const Duration(seconds: 2), (_) => _pollStats());
+        Timer.periodic(const Duration(seconds: 1), (_) => _pollStats());
   }
 
   void _stopStats() {
@@ -553,12 +577,21 @@ class PeerSession extends ChangeNotifier {
       // 看门狗据此判断直连是否还“活着”。
       if (framesDecoded >= 0) {
         _directStatsSeen = true;
-        if (framesDecoded > _lastFramesDecoded) {
+        final delta = framesDecoded - _lastFramesDecoded;
+        if (delta >= 3) {
+          // 1 秒内至少 3 帧才算真出帧；单关键帧不许续命/停中继。
           if (!_directVideoSeen) {
             DiaryLog.instance.add('直连首帧证据 framesDecoded=$framesDecoded');
           }
           _directVideoSeen = true;
           _lastDirectFrameAt = DateTime.now();
+          if (_directStreakPolls == 0) {
+            _directStreakSince = DateTime.now();
+            _directStreakStartDecoded = _lastFramesDecoded;
+          }
+          _directStreakPolls++;
+        } else {
+          _clearDirectStreak();
         }
         _lastFramesDecoded = framesDecoded;
       }
@@ -781,6 +814,9 @@ class PeerSession extends ChangeNotifier {
             if (msg['ok'] == true) {
               relayMode = true;
               _authenticated = true;
+              // 新鉴权纪元：被控发送序号可能从 1 重来（0.2.4）也
+              // 可能续大号（0.2.5），清零对两者都接受，防 seq 活锁。
+              _relayRxSeq = 0;
               DiaryLog.instance.add('中继鉴权通过，等待首帧 '
                   '（无帧看门狗将周期重发 relay_hello）');
               _setState(SessionState.connected, '中继模式（低帧率），等待画面…');
@@ -793,8 +829,11 @@ class PeerSession extends ChangeNotifier {
             } else {
               relayMode = false;
               _relayRequested = false;
-              // 鉴权被拒后看门狗停手，不拿错密码周期刷 hello。
-              _relayAuthFailed = true;
+              // 只对密码错误闩锁停手；「被控端正忙」等临时拒绝
+              // 让看门狗继续重试，不许一次拒绝永久黑屏。
+              if ('${msg['reason'] ?? ''}'.contains('密码')) {
+                _relayAuthFailed = true;
+              }
               DiaryLog.instance.add('中继鉴权失败 ${msg['reason'] ?? ''}');
               _setState(SessionState.failed, '${msg['reason'] ?? '中继鉴权失败'}');
             }
@@ -806,13 +845,23 @@ class PeerSession extends ChangeNotifier {
             if (frame == null) {
               _relayRxDropped++;
               _logRelayDropThrottled('中继坏帧丢弃 seq=${msg['seq']}');
-            } else if (!isNewerRelaySeq(frame.seq, _relayRxSeq)) {
+            } else if (!shouldAcceptRelayFrame(
+              seq: frame.seq,
+              lastAcceptedSeq: _relayRxSeq,
+              sinceLastFrame: _lastRelayFrameAt == null
+                  ? null
+                  : DateTime.now().difference(_lastRelayFrameAt!),
+            )) {
               // 旧帧/重帧丢弃并留痕：序号残留问题就是这样被发现的，
               // 不许再静默吞掉。
               _relayRxDropped++;
               _logRelayDropThrottled(
                   '中继旧帧丢弃 seq=${frame.seq} 已收序号=$_relayRxSeq');
             } else {
+              if (frame.seq <= _relayRxSeq) {
+                DiaryLog.instance.add('中继 seq 重同步 '
+                    '旧=$_relayRxSeq 新=${frame.seq}');
+              }
               _relayRxSeq = frame.seq;
               relayFrame = frame.jpeg;
               relayFrameWidth = frame.width;
@@ -1498,6 +1547,8 @@ class PeerSession extends ChangeNotifier {
     _lastRelayDropLogAt = null;
     _directVideoSeen = false;
     _directStatsSeen = false;
+    _clearDirectStreak();
+    _relayStoppedForDirect = false;
     _lastFramesDecoded = 0;
     _lastFramesEncoded = 0;
     _lastDirectFrameAt = null;
@@ -1510,13 +1561,19 @@ class PeerSession extends ChangeNotifier {
   /// 增长为准（防冻结帧冒充有画面）；无 stats 时退化为
   /// renderer 宽>0。
   bool get _directPictureLive {
-    if (!_directVideoSeen && remoteRenderer.videoWidth <= 0) return false;
-    if (_directStatsSeen) {
-      final last = _lastDirectFrameAt;
-      return last != null && DateTime.now().difference(last).inSeconds < 10;
-    }
-    return remoteRenderer.videoWidth > 0 || _directVideoSeen;
+    // 只认 framesDecoded 持续增长（近 2.5 秒内有 >=3帧/秒的轮询）。
+    // renderer 宽>0 永不归零、单关键帧也能刷宽，绝不作活着证据；
+    // 拿不到 framesDecoded 的平台就双路并行中继常开，正确性优先。
+    if (!_directStatsSeen) return false;
+    final last = _lastDirectFrameAt;
+    return last != null &&
+        DateTime.now().difference(last) <
+            const Duration(milliseconds: 2500);
   }
+
+  /// 供 UI 判「真有画面」（新鲜度），不用陈旧 videoWidth。
+  bool get directPictureLive => _directPictureLive;
+  bool get relayPictureLive => _relayPictureLive;
 
   bool get _relayPictureLive {
     final last = _lastRelayFrameAt;
@@ -1537,7 +1594,7 @@ class PeerSession extends ChangeNotifier {
   void _startPictureWatchdog() {
     if (_isHost || _disposed || !_viewerSessionActive) return;
     if (_pictureWatchdogTimer != null) return;
-    _pictureWatchdogTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+    _pictureWatchdogTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       _checkPictureWatchdog();
     });
   }
@@ -1554,17 +1611,31 @@ class PeerSession extends ChangeNotifier {
     if (_disposed || _isHost || !_viewerSessionActive) return;
     if (state == SessionState.idle || state == SessionState.failed) return;
     if (_directPictureLive) {
-      if (relayMode || _relayRequested) {
+      // 试用期没过：中继继续跑、UI 继续显示中继帧，直连后台证明
+      // 自己持续出帧。单帧证据停中继正是 0.2.5 闪一下没了的根因。
+      if ((relayMode || _relayRequested) && _directProbationPassed) {
         relayMode = false;
         _relayRequested = false;
+        _relayStoppedForDirect = true;
         if (_remoteId.isNotEmpty) {
           signaling.send(_remoteId, {'kind': 'relay_stop', 'v': 1});
         }
-        DiaryLog.instance.add('直连真出首帧，停止中继 '
-            'renderer宽=${remoteRenderer.videoWidth} '
-            'framesDecoded=$_lastFramesDecoded');
+        DiaryLog.instance.add('直连持续出帧5秒 '
+            'delta=${_lastFramesDecoded - _directStreakStartDecoded}，停中继');
         _setState(SessionState.connected, '已连接，正在观看（直连）');
       }
+      return;
+    }
+    if (_relayStoppedForDirect) {
+      // 直连冻结 >2.5 秒：立刻回中继，先顶上保留的最后一帧，
+      // 黑屏窗口归零；直连恢复须重新走 5 秒试用期，防振荡。
+      _relayStoppedForDirect = false;
+      _clearDirectStreak();
+      relayMode = true;
+      DiaryLog.instance.add('直连冻结，回中继 '
+          'framesDecoded=$_lastFramesDecoded');
+      _notify();
+      _sendRelayHello();
       return;
     }
     if (_relayPictureLive) return;

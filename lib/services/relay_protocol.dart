@@ -70,6 +70,21 @@ RelayFrame? parseRelayFrame(Map<String, dynamic> msg) {
 /// 同一会话内被控重新鉴权不重置发送序号，避免帧被判旧丢弃。
 bool isNewerRelaySeq(int seq, int lastAcceptedSeq) => seq > lastAcceptedSeq;
 
+/// 是否接受中继帧（含 seq 重同步）：正常只收更新序号；但若上一帧
+/// 已超过 [staleAfter] 没到（或从未到过），无条件接受并以该帧
+/// 序号为新基准。防跨版本活锁：0.2.4 被控每次重新鉴权把发送
+/// 序号清零从 1 重来，主控已收序号较大时旧逻辑整批判旧丢弃，
+/// 看门狗每 4 秒重发 hello 又把序号打回 1，永远追不上=永久黑屏。
+bool shouldAcceptRelayFrame({
+  required int seq,
+  required int lastAcceptedSeq,
+  required Duration? sinceLastFrame,
+  Duration staleAfter = const Duration(seconds: 6),
+}) {
+  if (isNewerRelaySeq(seq, lastAcceptedSeq)) return true;
+  return sinceLastFrame == null || sinceLastFrame > staleAfter;
+}
+
 /// 帧超限时的降宽重试序列：从当前目标宽逐级降到 480，
 /// 不静默丢帧（旧版降质仍超限就直接 return，一帧不发）。
 List<int> relayDownscaleWidths(int startWidth) {
