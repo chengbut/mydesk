@@ -58,6 +58,22 @@ void main() {
     );
   });
 
+  test('relay seq acceptance: new session restarts, stale dropped', () {
+    // 新会话已收序号重置为 0，被控从 1 开始的帧必须被接受
+    // （旧版共用序号残留大值，第二次连接帧全被判旧丢弃）。
+    expect(isNewerRelaySeq(1, 0), isTrue);
+    expect(isNewerRelaySeq(2, 1), isTrue);
+    expect(isNewerRelaySeq(1, 1), isFalse);
+    expect(isNewerRelaySeq(3, 9), isFalse);
+  });
+
+  test('downscale widths step down to 480 without silent drop', () {
+    expect(relayDownscaleWidths(1280), [1280, 1024, 800, 640, 480]);
+    expect(relayDownscaleWidths(800), [800, 640, 480]);
+    expect(relayDownscaleWidths(480), [480]);
+    expect(relayDownscaleWidths(1000), [1000, 800, 640, 480]);
+  });
+
   test('adaptive quality steps down when slow or large, up when fast', () {
     final down = adaptRelayQuality(
       width: 1280,

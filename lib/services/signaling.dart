@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math' show min;
+import 'dart:math' show Random, min;
 
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -104,11 +104,41 @@ class WebSocketSignaling implements SignalingClient {
   /// 本连接已注册成功的设备号；同号不重复 register。
   String? _registeredDeviceId;
 
-  /// 刚被服务器限速：下一次重连走长退避，避免立刻重连再被踢。
+  /// 刚被服务器限速/拒绝注册：下一次重连走长退避，避免立刻重连再被踢。
   bool _rateLimited = false;
+
+  /// 本连接注册已被服务器拒绝（device_in_use/register_banned 等）：
+  /// 服务器随错误下发的新 nonce 不许触发立刻重注册（曾形成
+  /// 注册→被拒→nonce→再注册的死循环，约几秒一轮刷到限速），
+  /// 必须断开走退避重连。
+  bool _registerBlocked = false;
+
+  /// 上次 register 是否带了 proof。裸注册（nonce 迟到、1.5 秒
+  /// 兼容路径）被 auth_failed 时不算终局：等服务器随错误下发的
+  /// 新 nonce 带 proof 重试一次；带 proof 还失败才是真被认领。
+  bool _lastRegisterHadProof = false;
+  bool _bareRegisterRetried = false;
+
+  /// 已用过的 nonce：同一 nonce 不重复注册。
+  String? _lastNonceUsed;
+  int _ignoredNonceCount = 0;
+
+  /// 注册成功时刻：短命连接（疑似被同号新连接顶掉）断开时不重置
+  /// 退避计数，退避逐次拉长，避免两端互相顶号约 4 秒一轮。
+  DateTime? _registeredAt;
+
+  /// 心跳 pong 跟踪：服务器回过 pong 后，ping 长时间无 pong
+  /// 判定半开连接，主动断开重连；从未回 pong 的旧服务器不误杀。
+  bool _pongSeen = false;
+  bool _awaitingPong = false;
+  DateTime? _pingSentAt;
+  int _droppedSendCount = 0;
+
   Timer? _nonceTimer;
   int _generation = 0;
+  int _connectingGeneration = -1;
   int _reconnectAttempt = 0;
+  final Random _random = Random();
   Timer? _registerTimer;
   Timer? _reconnectTimer;
   Timer? _heartbeatTimer;
@@ -148,19 +178,34 @@ class WebSocketSignaling implements SignalingClient {
     if (_closed) {
       throw StateError('WebSocketSignaling 已关闭，请重新创建实例');
     }
-    _authRejected = false;
-    final deviceChanged = _deviceId != deviceId;
+    final deviceChanged = _deviceId.isNotEmpty && _deviceId != deviceId;
     _deviceId = deviceId;
-    if (_state == SignalingConnectionState.connected) {
-      // 已在线只换设备号：新号需要新的 nonce 才能带 proof 注册，
-      // 服务器成功后不再下发 nonce，故断开重连走完整注册流程。
-      if (deviceChanged) _handleDrop(_generation);
+    if (!deviceChanged) {
+      // 幂等：同设备号已连接/连接中/注册中/等退避重连时，
+      // 重复调用直接返回。旧版只挡 connected 与 _connecting，
+      // 而 _connecting 在握手完成、等注册确认时就已清掉，
+      // 此时再调 connect 会新开一条 socket 注册同号，
+      // 服务器把旧连接顶掉、旧连接又自动重连顶回来，
+      // 形成约 4 秒一次的重复注册。
+      if (_state == SignalingConnectionState.connected ||
+          _connecting ||
+          _registerInFlight ||
+          _channel != null ||
+          _reconnectTimer != null) {
+        return;
+      }
+    } else if (_state == SignalingConnectionState.connected ||
+        _connecting ||
+        _channel != null ||
+        _reconnectTimer != null) {
+      // 换设备号：新号需要新的 nonce 才能带 proof 注册，
+      // 断开现有连接走完整注册流程（退避重连会用新号注册）。
+      _authRejected = false;
+      _handleDrop(_generation);
       return;
     }
-    if (_connecting) return;
-    // 正等退避计时：显式调用视为手动重试，立即尝试。
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
+    // 走到这里是真正的新连接（首次或鉴权被拒后用户手动重试）。
+    _authRejected = false;
     _setState(SignalingConnectionState.reconnecting);
     await _attemptConnect();
   }
@@ -170,7 +215,25 @@ class WebSocketSignaling implements SignalingClient {
     _connecting = true;
     _registerInFlight = false;
     _registeredDeviceId = null;
+    _registerBlocked = false;
+    _bareRegisterRetried = false;
+    _lastRegisterHadProof = false;
+    _lastNonceUsed = null;
+    _pongSeen = false;
+    _awaitingPong = false;
+    _pingSentAt = null;
+    // 防御：新尝试前先关掉任何残留旧连接，绝不让两条同号连接
+    // 同时挂在服务器上互相顶号。
+    final staleSub = _subscription;
+    _subscription = null;
+    unawaited(staleSub?.cancel() ?? Future<void>.value());
+    final staleChannel = _channel;
+    _channel = null;
+    if (staleChannel != null) {
+      unawaited(staleChannel.sink.close().catchError((Object _) {}));
+    }
     final generation = ++_generation;
+    _connectingGeneration = generation;
     try {
       final candidates = url
           .split(RegExp(r'[,;]'))
@@ -213,22 +276,21 @@ class WebSocketSignaling implements SignalingClient {
       if (channel == null) throw lastError ?? StateError('no signaling url');
       if (_closed || generation != _generation) return;
       // 新服务器先下发 auth_nonce，收到后再带 proof 注册；
-      // 旧服务器不下发 nonce，1.5 秒后退化为裸注册兼容。
+      // 旧服务器不下发 nonce，3 秒后退化为裸注册兼容
+      // （给慢链路的 nonce 留足时间，少走裸注册被拒的弯路）。
+      // 注册确认计时在 _sendRegister 发出时才起算，不再从连接
+      // 尝试开始算——旧版慢链路上确认窗口被握手吃掉，
+      // 约 5 秒就误判无确认断开重注册。
       _nonceTimer?.cancel();
-      _nonceTimer = Timer(const Duration(milliseconds: 1500), () {
+      _nonceTimer = Timer(const Duration(seconds: 3), () {
         if (!_closed && generation == _generation) _sendRegister();
-      });
-      // 必须等服务器 registered 确认才算上线；旧服务器无确认则超时换下一地址。
-      _registerTimer?.cancel();
-      _registerTimer = Timer(const Duration(seconds: 5), () {
-        DiaryLog.instance.add('信令注册无确认，换地址重连');
-        _handleDrop(generation);
       });
     } catch (_) {
       // 首次失败与重连失败统一在此排下一次退避重连，不向上抛。
       _handleDrop(generation);
     } finally {
-      _connecting = false;
+      // 只清自己这一代的闩锁，迟到回调不许清掉新尝试的闩锁。
+      if (_connectingGeneration == generation) _connecting = false;
     }
   }
 
@@ -238,47 +300,115 @@ class WebSocketSignaling implements SignalingClient {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
       if (decoded['type'] == 'auth_nonce') {
         _nonceTimer?.cancel();
-        // 已注册成功或注册进行中：忽略多余 nonce，绝不重复 register。
-        // 只有注册失败后服务器下发的 nonce（重试用）才会被处理，
-        // 因为 error 分支已清掉 _registerInFlight 且状态未 connected。
+        final nonce = decoded['nonce'];
+        // 已注册成功/注册进行中/注册已被拒待退避/同一 nonce：
+        // 忽略多余 nonce，绝不重复 register。服务器在每次注册
+        // 失败后都会下发新 nonce，旧版清掉 _registerInFlight 后
+        // 立刻拿它重注册，device_in_use/register_banned 等
+        // 持续性拒绝就变成几秒一轮的注册死循环。
         if (_state == SignalingConnectionState.connected ||
-            _registerInFlight) {
+            _registerInFlight ||
+            _registerBlocked ||
+            _registeredDeviceId != null ||
+            nonce is! String ||
+            nonce.isEmpty ||
+            nonce == _lastNonceUsed) {
+          _ignoredNonceCount++;
+          if (_ignoredNonceCount == 1 || _ignoredNonceCount % 20 == 0) {
+            DiaryLog.instance.add('忽略多余 auth_nonce '
+                'state=$_state 注册中=$_registerInFlight '
+                '累计忽略=$_ignoredNonceCount');
+          }
           return;
         }
-        final nonce = decoded['nonce'];
-        if (nonce is String && nonce.isNotEmpty) _sendRegister(nonce: nonce);
+        _sendRegister(nonce: nonce);
       } else if (decoded['type'] == 'registered') {
+        if (_state == SignalingConnectionState.connected &&
+            _registeredDeviceId == _deviceId) {
+          return; // 重复确认：幂等忽略，不重启心跳不刷日志。
+        }
         _registerTimer?.cancel();
         _registerInFlight = false;
         _registeredDeviceId = _deviceId;
-        _reconnectAttempt = 0;
+        _registeredAt = DateTime.now();
+        // 不立刻清退避计数：连接活过 30 秒才算真稳定（见
+        // _handleDrop），短命连接逐次拉长退避防互相顶号。
         _rateLimited = false;
         _setState(SignalingConnectionState.connected);
         _startHeartbeat(generation);
         DiaryLog.instance.add('信令注册成功 设备=$_deviceId');
+      } else if (decoded['type'] == 'pong') {
+        _pongSeen = true;
+        _awaitingPong = false;
       } else if (decoded['type'] == 'error') {
-        DiaryLog.instance.add('信令错误 ${decoded['code']} 对方=${decoded['to']}');
-        _registerInFlight = false;
-        if (decoded['code'] == 'rate_limited') {
+        final code = '${decoded['code']}';
+        DiaryLog.instance.add('信令错误 $code 对方=${decoded['to']}');
+        if (code == 'peer_offline' ||
+            code == 'from_mismatch' ||
+            code == 'message_too_large') {
+          // 与注册无关的错误：不许动注册闩锁（旧版一律清
+          // _registerInFlight，给重复注册留了口子）。
+          if (code == 'peer_offline' && !_controller.isClosed) {
+            _controller.add({'kind': 'peer_offline', 'from': decoded['to']});
+          }
+          return;
+        }
+        if (code == 'rate_limited') {
           // 被限速：服务器随即断开，走长退避重连；这不是对方离线，
           // 不向上层误报 peer_offline。
           _rateLimited = true;
+          _registerInFlight = false;
           _registerTimer?.cancel();
           return;
         }
-        if (decoded['code'] == 'auth_failed') {
-          // 设备号已被别的密钥认领：再重连也是被拒，停下等用户处理，
-          // 避免无限重连触发服务器封禁。
+        if (_state == SignalingConnectionState.connected) {
+          // 已注册连接上的其它错误只记日志，不拆连接不重注册。
+          return;
+        }
+        // 以下都是注册阶段的拒绝。
+        _registerInFlight = false;
+        _registerTimer?.cancel();
+        if (code == 'auth_failed' &&
+            !_lastRegisterHadProof &&
+            !_bareRegisterRetried &&
+            authProof != null) {
+          // 裸注册被拒（nonce 迟到走了兼容路径）：等服务器随
+          // 错误下发的新 nonce，带 proof 重试一次，不算终局。
+          _bareRegisterRetried = true;
+          DiaryLog.instance.add('裸注册被拒，等新 nonce 带 proof 重试');
+          return;
+        }
+        if (code == 'auth_failed') {
+          // 带 proof 还失败：设备号已被别的密钥认领，再重连也是
+          // 被拒，停下等用户处理，避免无限重连触发服务器封禁。
           _authRejected = true;
-          _registerTimer?.cancel();
+          _registerBlocked = true;
+          // 关掉本连接并作废其回调：不留残留 socket，
+          // 用户处理后手动 connect 能干净重试。
+          _generation++;
+          _nonceTimer?.cancel();
+          _stopHeartbeat();
+          final sub = _subscription;
+          _subscription = null;
+          unawaited(sub?.cancel() ?? Future<void>.value());
+          final channel = _channel;
+          _channel = null;
+          if (channel != null) {
+            unawaited(channel.sink.close().catchError((Object _) {}));
+          }
           _setState(SignalingConnectionState.disconnected);
           DiaryLog.instance.add('信令注册鉴权失败：设备号已被认领');
           return;
         }
-        // 只有明确的 peer_offline 才通知上层，其它错误码不误报。
-        if (decoded['code'] == 'peer_offline' && !_controller.isClosed) {
-          _controller.add({'kind': 'peer_offline', 'from': decoded['to']});
+        // device_in_use / register_banned / bad_device_id 等：
+        // 本连接不许再拿随附 nonce 立刻重注册，断开走退避；
+        // device_in_use 与 banned 走长退避，给旧连接/封禁窗口让路。
+        _registerBlocked = true;
+        if (code == 'device_in_use' || code == 'register_banned') {
+          _rateLimited = true;
         }
+        DiaryLog.instance.add('信令注册被拒 $code，断开退避重连');
+        _handleDrop(generation);
       } else if (decoded['type'] == 'signal') {
         final data = decoded['data'];
         if (data is Map) {
@@ -300,6 +430,20 @@ class WebSocketSignaling implements SignalingClient {
     _generation++;
     _registerInFlight = false;
     _registeredDeviceId = null;
+    // 连接活过 30 秒才清退避计数；刚注册就被断（疑似同号新连接
+    // 顶号，或链路抖动）保留计数，退避逐次拉长到上限，
+    // 两端不再约 4 秒一轮互相顶号。
+    final registeredAt = _registeredAt;
+    if (registeredAt != null) {
+      final lived = DateTime.now().difference(registeredAt);
+      if (lived.inSeconds >= 30) {
+        _reconnectAttempt = 0;
+      } else {
+        DiaryLog.instance.add('信令短命连接断开 存活=${lived.inSeconds}秒 '
+            '退避计数=$_reconnectAttempt');
+      }
+      _registeredAt = null;
+    }
     _registerTimer?.cancel();
     _nonceTimer?.cancel();
     _stopHeartbeat();
@@ -322,10 +466,18 @@ class WebSocketSignaling implements SignalingClient {
     var delay = initialReconnectDelay * factor;
     if (delay > maxReconnectDelay) delay = maxReconnectDelay;
     if (_rateLimited) {
-      // 限速后长退避：至少等满上限间隔再重连，给服务器窗口冷却。
+      // 限速/被拒后长退避：至少等满上限间隔再重连，
+      // 给服务器窗口冷却、给旧连接让路。
       _rateLimited = false;
       delay = maxReconnectDelay;
-      DiaryLog.instance.add('信令被限速，${delay.inSeconds} 秒后重连');
+      DiaryLog.instance.add('信令长退避，${delay.inSeconds} 秒后重连');
+    }
+    // ±20% 抖动：同号两端/多设备不同步重连，避免撞车顶号。
+    final jitterMs =
+        (delay.inMilliseconds * 0.2 * (_random.nextDouble() * 2 - 1)).round();
+    delay = Duration(milliseconds: delay.inMilliseconds + jitterMs);
+    if (delay < const Duration(milliseconds: 200)) {
+      delay = const Duration(milliseconds: 200);
     }
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
@@ -338,8 +490,21 @@ class WebSocketSignaling implements SignalingClient {
     if (heartbeatInterval <= Duration.zero) return;
     _heartbeatTimer = Timer.periodic(heartbeatInterval, (_) {
       if (_closed || generation != _generation) return;
+      // 半开检测：服务器回过 pong 后，ping 超过 1.5 个心跳周期
+      // 没 pong 就判定连接已死，主动断开重连，不再假装在线。
+      // 从未回 pong 的旧服务器不误杀（只保活）。
+      if (_awaitingPong &&
+          _pongSeen &&
+          _pingSentAt != null &&
+          DateTime.now().difference(_pingSentAt!) > heartbeatInterval * 1.5) {
+        DiaryLog.instance.add('信令心跳无 pong，判定半开断开重连');
+        _handleDrop(generation);
+        return;
+      }
       try {
         _channel?.sink.add(jsonEncode({'type': 'ping'}));
+        _awaitingPong = true;
+        _pingSentAt = DateTime.now();
       } catch (_) {
         _handleDrop(generation);
       }
@@ -352,24 +517,54 @@ class WebSocketSignaling implements SignalingClient {
   }
 
   void _sendRegister({String? nonce}) {
-    // 幂等 guard：同一连接同设备号已注册/注册进行中，不重复发。
-    if (_registerInFlight || _registeredDeviceId == _deviceId) return;
+    // 幂等 guard：同一连接同设备号已注册/注册进行中/已被拒，
+    // 不重复发。
+    if (_registerInFlight ||
+        _registerBlocked ||
+        _registeredDeviceId == _deviceId) {
+      return;
+    }
     if (_channel == null) return;
     _registerInFlight = true;
+    if (nonce != null) _lastNonceUsed = nonce;
     final claim = authClaim;
     final proof = authProof;
-    _channel?.sink.add(jsonEncode({
-      'type': 'register',
-      'deviceId': _deviceId,
-      'v': 1,
-      if (claim != null) 'authClaim': claim(),
-      if (nonce != null && proof != null) 'authProof': proof(nonce),
-    }));
+    _lastRegisterHadProof = nonce != null && proof != null;
+    final generation = _generation;
+    try {
+      _channel!.sink.add(jsonEncode({
+        'type': 'register',
+        'deviceId': _deviceId,
+        'v': 1,
+        if (claim != null) 'authClaim': claim(),
+        if (nonce != null && proof != null) 'authProof': proof(nonce),
+      }));
+    } catch (e) {
+      DiaryLog.instance.add('信令 register 发送失败 $e，断开重连');
+      _handleDrop(generation);
+      return;
+    }
+    // 注册确认计时从发出 register 起算（6 秒）：必须等服务器
+    // registered 确认才算上线，超时断开退避重连。
+    _registerTimer?.cancel();
+    _registerTimer = Timer(const Duration(seconds: 6), () {
+      if (_closed || generation != _generation) return;
+      if (_state == SignalingConnectionState.connected) return;
+      DiaryLog.instance.add('信令注册无确认，断开退避重连');
+      _handleDrop(generation);
+    });
   }
 
   @override
   void send(String toDeviceId, Map<String, dynamic> message) {
     if (_state != SignalingConnectionState.connected || _channel == null) {
+      // 丢弃留痕（节流）：relay_hello/帧被静默吞掉曾让无画面
+      // 问题无从查起。
+      _droppedSendCount++;
+      if (_droppedSendCount == 1 || _droppedSendCount % 50 == 0) {
+        DiaryLog.instance.add('信令未连接丢弃发送 kind=${message['kind']} '
+            'state=$_state 累计丢弃=$_droppedSendCount');
+      }
       return;
     }
     try {
@@ -392,6 +587,10 @@ class WebSocketSignaling implements SignalingClient {
     _generation++;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _registerTimer?.cancel();
+    _registerTimer = null;
+    _nonceTimer?.cancel();
+    _nonceTimer = null;
     _stopHeartbeat();
     await _subscription?.cancel();
     _subscription = null;

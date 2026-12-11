@@ -45,6 +45,30 @@ const kAppVersion = '0.2.4';
 bool _isWide(BuildContext context) =>
     kIsTvBuild || MediaQuery.sizeOf(context).width > 900;
 
+/// iOS 规范最小触控目标 44pt：所有可点控件高度/宽度不低于此值。
+const double _kMinTouch = 44;
+
+/// 对话框按钮统一 ≥44pt 高、字号 16，避免点不准。
+final ButtonStyle _dialogButtonStyle = TextButton.styleFrom(
+  minimumSize: const Size(72, _kMinTouch),
+  padding: const EdgeInsets.symmetric(horizontal: 16),
+  textStyle: const TextStyle(fontSize: 16),
+);
+final ButtonStyle _dialogFilledStyle = FilledButton.styleFrom(
+  minimumSize: const Size(72, _kMinTouch),
+  padding: const EdgeInsets.symmetric(horizontal: 16),
+  textStyle: const TextStyle(fontSize: 16),
+);
+
+/// 真实反馈：短提示（复制成功/发送失败/模式说明等），不静默。
+void _toast(BuildContext context, String message) {
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
+    );
+}
+
 const _teal = Color(0xFF2DD4BF);
 const _blue = Color(0xFF2563EB);
 const _deep = Color(0xFF06121F);
@@ -297,10 +321,12 @@ class _GlassButtonState extends State<_GlassButton> {
           hoverColor: _teal.withValues(alpha: 0.18),
           onFocusChange: (focused) => setState(() => _focused = focused),
           borderRadius: radius,
-          child: Padding(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: _kMinTouch),
+            child: Padding(
             padding: EdgeInsets.symmetric(
-              horizontal: wide ? 24 : 18,
-              vertical: wide ? 18 : 14,
+              horizontal: wide ? 24 : 16,
+              vertical: wide ? 16 : 11,
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -310,6 +336,7 @@ class _GlassButtonState extends State<_GlassButton> {
                 SizedBox(width: wide ? 10 : 8),
                 Text(
                   widget.label,
+                  maxLines: 1,
                   style: TextStyle(
                     color: Colors.white,
                     fontSize: wide ? 19 : 16,
@@ -317,6 +344,7 @@ class _GlassButtonState extends State<_GlassButton> {
                   ),
                 ),
               ],
+            ),
             ),
           ),
         ),
@@ -494,6 +522,9 @@ class _HomePageState extends State<HomePage> {
   QualityPreset _qualityPreset = QualitySettings.defaultPreset;
   List<_SavedDevice> _savedDevices = const [];
 
+  /// 首页分栏：0 设备 / 1 连接 / 2 设置，不再一页长列表全堆。
+  int _homeTab = 0;
+
   bool get _isIOS => !kIsWeb && Platform.isIOS;
 
   @override
@@ -569,10 +600,12 @@ class _HomePageState extends State<HomePage> {
         content: Text('设备 $remoteId 请求连接并控制本机。\n只接受你认识的人。'),
         actions: [
           TextButton(
+            style: _dialogButtonStyle,
             onPressed: () => Navigator.pop(context, false),
             child: const Text('拒绝'),
           ),
           FilledButton(
+            style: _dialogFilledStyle,
             onPressed: () => Navigator.pop(context, true),
             child: const Text('接受'),
           ),
@@ -593,10 +626,12 @@ class _HomePageState extends State<HomePage> {
         content: Text('$name（$mb MB）\n接收后保存到下载/文档目录的 mydesk 文件夹。'),
         actions: [
           TextButton(
+            style: _dialogButtonStyle,
             onPressed: () => Navigator.pop(context, false),
             child: const Text('拒绝'),
           ),
           FilledButton(
+            style: _dialogFilledStyle,
             onPressed: () => Navigator.pop(context, true),
             child: const Text('接收'),
           ),
@@ -756,10 +791,12 @@ class _HomePageState extends State<HomePage> {
         ),
         actions: [
           TextButton(
+            style: _dialogButtonStyle,
             onPressed: () => Navigator.pop(context, false),
             child: const Text('取消'),
           ),
           FilledButton(
+            style: _dialogFilledStyle,
             onPressed: () => Navigator.pop(context, true),
             child: const Text('保存'),
           ),
@@ -791,13 +828,13 @@ class _HomePageState extends State<HomePage> {
     await _persistSavedDevices();
   }
 
-  Future<void> _connectSaved(_SavedDevice device) async {
+  Future<void> _connectSaved(_SavedDevice device, {String? openPanel}) async {
     _remoteIdController.text = device.id;
     _remotePasswordController.text = device.password;
-    await _connect();
+    await _connect(openPanel: openPanel);
   }
 
-  Future<void> _connect({bool viewOnly = false}) async {
+  Future<void> _connect({bool viewOnly = false, String? openPanel}) async {
     final session = await _ensureSession();
     session.viewOnly = viewOnly;
     await session.connectTo(
@@ -818,7 +855,9 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     Navigator.push(
       context,
-      MaterialPageRoute(builder: (_) => RemotePage(session: session)),
+      MaterialPageRoute(
+        builder: (_) => RemotePage(session: session, initialPanel: openPanel),
+      ),
     );
   }
 
@@ -832,7 +871,7 @@ class _HomePageState extends State<HomePage> {
         child: InkWell(
           onTap: onTap,
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 14),
+            padding: const EdgeInsets.symmetric(vertical: 12),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -857,22 +896,30 @@ class _HomePageState extends State<HomePage> {
         children: [
           Row(
             children: [
+              // 原「返回」钮实际不返回（只查在线）——改名为刷新在线状态，名实相符。
               Container(
-                width: 44,
-                height: 44,
+                width: _kMinTouch,
+                height: _kMinTouch,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
                   color: Colors.white.withValues(alpha: 0.14),
                 ),
                 child: IconButton(
+                  tooltip: '刷新在线状态',
+                  constraints: const BoxConstraints(
+                    minWidth: _kMinTouch,
+                    minHeight: _kMinTouch,
+                  ),
+                  padding: EdgeInsets.zero,
                   icon: const Icon(
-                    Icons.arrow_back_ios_new_rounded,
+                    Icons.refresh_rounded,
                     color: Colors.white,
                     size: 20,
                   ),
                   onPressed: () async {
                     final s = await _ensureSession();
                     s.queryPresence(device.id);
+                    if (mounted) _toast(context, '已查询在线状态，稍等片刻看徽标');
                   },
                 ),
               ),
@@ -907,24 +954,34 @@ class _HomePageState extends State<HomePage> {
                   ],
                 ),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  device.displayName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 22,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ),
+              const Spacer(),
               IconButton(
+                tooltip: '改名',
+                constraints: const BoxConstraints(
+                  minWidth: _kMinTouch,
+                  minHeight: _kMinTouch,
+                ),
                 icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
                 onPressed: () => _renameDevice(device),
               ),
             ],
+          ),
+          const SizedBox(height: 10),
+          // 设备名独占整行完整显示，不再被徽标/按钮挤成省略号。
+          Text(
+            device.displayName,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          Text(
+            device.formattedId,
+            style: TextStyle(
+              color: Colors.white.withValues(alpha: 0.6),
+              fontSize: 14,
+            ),
           ),
           const SizedBox(height: 14),
           InkWell(
@@ -968,7 +1025,7 @@ class _HomePageState extends State<HomePage> {
               gridItem(
                 Icons.folder_copy_rounded,
                 '文件传输',
-                () => _connectSaved(device),
+                () => _connectSaved(device, openPanel: 'file'),
               ),
               gridItem(
                 Icons.play_circle_outline_rounded,
@@ -982,7 +1039,7 @@ class _HomePageState extends State<HomePage> {
               gridItem(
                 Icons.chat_bubble_outline_rounded,
                 '聊天',
-                () => _connectSaved(device),
+                () => _connectSaved(device, openPanel: 'chat'),
               ),
               gridItem(
                 Icons.apps_rounded,
@@ -1055,7 +1112,12 @@ class _HomePageState extends State<HomePage> {
                     children: [
                       row(Icons.folder_copy_rounded, '文件传输', () {
                         Navigator.pop(sheetContext);
-                        _connectSaved(device);
+                        _connectSaved(device, openPanel: 'file');
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      row(Icons.chat_bubble_outline_rounded, '聊天', () {
+                        Navigator.pop(sheetContext);
+                        _connectSaved(device, openPanel: 'chat');
                       }),
                       const Divider(color: Colors.white12, height: 1),
                       row(Icons.play_circle_outline_rounded, '观看模式', () {
@@ -1067,18 +1129,12 @@ class _HomePageState extends State<HomePage> {
                       const Divider(color: Colors.white12, height: 1),
                       row(Icons.keyboard_rounded, '键盘', () {
                         Navigator.pop(sheetContext);
-                        _connectSaved(device);
+                        _connectSaved(device, openPanel: 'keyboard');
                       }),
                       const Divider(color: Colors.white12, height: 1),
-                      row(Icons.restart_alt_rounded, '重启（连接后操作）', () {
+                      row(Icons.edit_outlined, '改名', () {
                         Navigator.pop(sheetContext);
-                        _connectSaved(device);
-                      }),
-                      const Divider(color: Colors.white12, height: 1),
-                      row(Icons.power_settings_new_rounded, '关机（连接后操作）',
-                          () {
-                        Navigator.pop(sheetContext);
-                        _connectSaved(device);
+                        _renameDevice(device);
                       }),
                     ],
                   ),
@@ -1168,7 +1224,66 @@ class _HomePageState extends State<HomePage> {
                             ),
                           ],
                         ),
-                        const SizedBox(height: 28),
+                        const SizedBox(height: 20),
+                        // 分栏：设备 / 连接 / 设置，各看各的，不再一页长列表。
+                        Container(
+                          padding: const EdgeInsets.all(4),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.10),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.22),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              for (final (index, label, icon) in const [
+                                (0, '设备', Icons.devices_rounded),
+                                (1, '连接', Icons.link_rounded),
+                                (2, '设置', Icons.tune_rounded),
+                              ])
+                                Expanded(
+                                  child: InkWell(
+                                    onTap: () =>
+                                        setState(() => _homeTab = index),
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: Container(
+                                      height: _kMinTouch,
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        color: _homeTab == index
+                                            ? _teal.withValues(alpha: 0.35)
+                                            : Colors.transparent,
+                                        borderRadius:
+                                            BorderRadius.circular(12),
+                                      ),
+                                      child: Row(
+                                        mainAxisAlignment:
+                                            MainAxisAlignment.center,
+                                        children: [
+                                          Icon(icon,
+                                              size: 20, color: Colors.white),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            label,
+                                            style: TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 16,
+                                              fontWeight: _homeTab == index
+                                                  ? FontWeight.bold
+                                                  : FontWeight.w500,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                        if (_homeTab == 0)
                         _GlassCard(
                           child: Column(
                             children: [
@@ -1206,9 +1321,14 @@ class _HomePageState extends State<HomePage> {
                                     label: '复制设备号',
                                     autofocus: wide,
                                     icon: Icons.copy_rounded,
-                                    onPressed: () => Clipboard.setData(
-                                      ClipboardData(text: identity.deviceId),
-                                    ),
+                                    onPressed: () async {
+                                      await Clipboard.setData(
+                                        ClipboardData(text: identity.deviceId),
+                                      );
+                                      if (mounted) {
+                                        _toast(context, '设备号已复制');
+                                      }
+                                    },
                                   ),
                                   _GlassButton(
                                     label:
@@ -1233,6 +1353,7 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                         SizedBox(height: cardGap),
+                        if (_homeTab == 0)
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1268,6 +1389,14 @@ class _HomePageState extends State<HomePage> {
                                     final s = await _ensureSession();
                                     for (final d in _savedDevices) {
                                       s.queryPresence(d.id);
+                                    }
+                                    if (mounted) {
+                                      _toast(
+                                        context,
+                                        _savedDevices.isEmpty
+                                            ? '暂无已保存设备'
+                                            : '已查询在线状态，稍等片刻看状态点',
+                                      );
                                     }
                                   },
                                 ),
@@ -1331,11 +1460,12 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
-                        if (_savedDevices.isNotEmpty) ...[
+                        if (_homeTab == 0 && _savedDevices.isNotEmpty) ...[
                           SizedBox(height: cardGap),
                           _buildDevicePreviewCard(_savedDevices.first),
                         ],
                         SizedBox(height: cardGap),
+                        if (_homeTab == 1)
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1390,6 +1520,7 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                         SizedBox(height: cardGap),
+                        if (_homeTab == 2)
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1410,7 +1541,7 @@ class _HomePageState extends State<HomePage> {
                               ),
                               const SizedBox(height: 16),
                               Text(
-                                '画质（本机被连接共享时生效）',
+                                '画质（本机被连接共享时生效，切换即时保存）',
                                 style: TextStyle(
                                   color: Colors.white.withValues(alpha: 0.75),
                                 ),
@@ -1422,6 +1553,15 @@ class _HomePageState extends State<HomePage> {
                                 children: [
                                   for (final preset in QualityPreset.values)
                                     ChoiceChip(
+                                      // 触控高度 ≥44：加大内边距，不再点不准。
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 12,
+                                      ),
+                                      labelPadding:
+                                          const EdgeInsets.symmetric(
+                                        horizontal: 4,
+                                      ),
                                       label: Text(
                                         '${preset.label} '
                                         '${preset.width}×${preset.height}',
@@ -1448,7 +1588,7 @@ class _HomePageState extends State<HomePage> {
                                 children: [
                                   Expanded(
                                     child: Text(
-                                      '同步剪贴板（连接校验通过后生效）',
+                                      '同步剪贴板（即时生效，连接校验通过后同步）',
                                       style: TextStyle(
                                         color: Colors.white
                                             .withValues(alpha: 0.85),
@@ -1475,7 +1615,7 @@ class _HomePageState extends State<HomePage> {
                               if (_settings != null) ...[
                                 const Divider(color: Colors.white24),
                                 _SettingSwitch(
-                                  label: '无人值守（默认开：密码对了直接连入，不再弹窗确认）',
+                                  label: '无人值守（下次连入生效：密码对了直接连入，不再弹窗）',
                                   value: _settings!.unattended,
                                   onChanged: (v) async {
                                     _settings!.unattended = v;
@@ -1520,6 +1660,7 @@ class _HomePageState extends State<HomePage> {
                                                 ),
                                               ),
                                               TextButton(
+                                                style: _dialogButtonStyle,
                                                 onPressed: () async {
                                                   await TrustedDevices.remove(
                                                       id);
@@ -1534,7 +1675,7 @@ class _HomePageState extends State<HomePage> {
                                   },
                                 ),
                                 _SettingSwitch(
-                                  label: '允许被远程控制（关 = 对方只能看）',
+                                  label: '允许被远程控制（即时生效；关 = 对方只能看）',
                                   value: _settings!.allowControl,
                                   onChanged: (v) async {
                                     _settings!.allowControl = v;
@@ -1544,7 +1685,7 @@ class _HomePageState extends State<HomePage> {
                                   },
                                 ),
                                 _SettingSwitch(
-                                  label: '允许接收文件',
+                                  label: '允许接收文件（即时生效）',
                                   value: _settings!.allowFiles,
                                   onChanged: (v) async {
                                     _settings!.allowFiles = v;
@@ -1554,7 +1695,7 @@ class _HomePageState extends State<HomePage> {
                                   },
                                 ),
                                 _SettingSwitch(
-                                  label: '共享时带系统声音（平台支持时）',
+                                  label: '共享时带系统声音（下次共享生效，平台支持时）',
                                   value: _settings!.audioEnabled,
                                   onChanged: (v) async {
                                     _settings!.audioEnabled = v;
@@ -1562,7 +1703,7 @@ class _HomePageState extends State<HomePage> {
                                   },
                                 ),
                                 _SettingSwitch(
-                                  label: '自适应码率（网络差自动降档）',
+                                  label: '自适应码率（下次连接生效，网络差自动降档）',
                                   value: _settings!.adaptiveBitrate,
                                   onChanged: (v) async {
                                     _settings!.adaptiveBitrate = v;
@@ -1601,7 +1742,13 @@ class _HomePageState extends State<HomePage> {
                                 _GlassButton(
                                   label: '保存服务器设置（下次启动生效）',
                                   icon: Icons.save_outlined,
-                                  onPressed: _saveSettings,
+                                  onPressed: () async {
+                                    await _saveSettings();
+                                    if (mounted) {
+                                      _toast(context,
+                                          '已保存，重启 App 后按新服务器连接');
+                                    }
+                                  },
                                 ),
                                 if (!kIsWeb && Platform.isAndroid) ...[
                                   const SizedBox(height: 10),
@@ -1629,7 +1776,8 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
-                        const SizedBox(height: 14),
+                        if (_homeTab == 2) const SizedBox(height: 14),
+                        if (_homeTab == 2)
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1748,7 +1896,7 @@ class _HomePageState extends State<HomePage> {
                             ),
                           ),
                         ],
-                        if (_history.isNotEmpty) ...[
+                        if (_homeTab == 0 && _history.isNotEmpty) ...[
                           SizedBox(height: cardGap),
                           _GlassCard(
                             child: Column(
@@ -1805,7 +1953,8 @@ class _HomePageState extends State<HomePage> {
                             ),
                           ),
                         ],
-                        const SizedBox(height: 18),
+                        if (_homeTab == 2) const SizedBox(height: 18),
+                        if (_homeTab == 2)
                         _GlassCard(
                           radius: 22,
                           padding: const EdgeInsets.all(18),
@@ -1856,25 +2005,34 @@ class _SettingSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Expanded(
-          child: Text(
-            label,
-            style: TextStyle(color: Colors.white.withValues(alpha: 0.85)),
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: _kMinTouch),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.85),
+                fontSize: 16,
+                height: 1.3,
+              ),
+            ),
           ),
-        ),
-        Switch(
-          value: value,
-          activeThumbColor: _teal,
-          onChanged: onChanged,
-        ),
-      ],
+          const SizedBox(width: 12),
+          Switch(
+            value: value,
+            activeThumbColor: _teal,
+            onChanged: onChanged,
+          ),
+        ],
+      ),
     );
   }
 }
 
-/// 设备列表一行：图标 + 名称/设备号 + 在线状态点 + 一键连接。
+/// 设备列表一行：名字独占整行完整显示（不再被连接/改名/删除挤爆），
+/// 第二行状态，第三行操作按钮（均 ≥44pt）。
 class _DeviceRow extends StatelessWidget {
   const _DeviceRow({
     required this.name,
@@ -1896,90 +2054,121 @@ class _DeviceRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      children: [
-        Container(
-          width: 46,
-          height: 46,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            color: Colors.white.withValues(alpha: 0.10),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
-          ),
-          child: const Icon(Icons.monitor_rounded, color: Colors.white),
-        ),
-        const SizedBox(width: 14),
-        Expanded(
-          child: Column(
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                name,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(14),
+                  color: Colors.white.withValues(alpha: 0.10),
+                  border:
+                      Border.all(color: Colors.white.withValues(alpha: 0.22)),
                 ),
+                child: const Icon(Icons.monitor_rounded, color: Colors.white),
               ),
-              const SizedBox(height: 3),
-              Row(
-                children: [
-                  Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: dotColor,
-                    ),
-                  ),
-                  const SizedBox(width: 7),
-                  Flexible(
-                    child: Text(
-                      '$subtitle · $statusText',
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.62),
-                        fontSize: 13,
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      name,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w600,
+                        height: 1.25,
                       ),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            color: dotColor,
+                          ),
+                        ),
+                        const SizedBox(width: 7),
+                        Expanded(
+                          child: Text(
+                            '$subtitle · $statusText',
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.62),
+                              fontSize: 14,
+                              height: 1.3,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
-        ),
-        if (onConnect != null) ...[
-          const SizedBox(width: 10),
-          _GlassButton(
-            label: '连接',
-            icon: Icons.link_rounded,
-            primary: true,
-            onPressed: onConnect,
-          ),
+          if (onConnect != null || onRename != null || onRemove != null) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                if (onConnect != null)
+                  Expanded(
+                    child: _GlassButton(
+                      label: '连接',
+                      icon: Icons.link_rounded,
+                      primary: true,
+                      onPressed: onConnect,
+                    ),
+                  ),
+                if (onRename != null) ...[
+                  const SizedBox(width: 10),
+                  IconButton(
+                    tooltip: '改名',
+                    constraints: const BoxConstraints(
+                      minWidth: _kMinTouch,
+                      minHeight: _kMinTouch,
+                    ),
+                    icon: const Icon(Icons.edit_outlined),
+                    color: Colors.white70,
+                    onPressed: onRename,
+                  ),
+                ],
+                if (onRemove != null)
+                  IconButton(
+                    tooltip: '删除设备',
+                    constraints: const BoxConstraints(
+                      minWidth: _kMinTouch,
+                      minHeight: _kMinTouch,
+                    ),
+                    icon: const Icon(Icons.delete_outline_rounded),
+                    color: Colors.white70,
+                    onPressed: onRemove,
+                  ),
+              ],
+            ),
+          ],
         ],
-        if (onRename != null)
-          IconButton(
-            tooltip: '改名',
-            icon: const Icon(Icons.edit_outlined),
-            color: Colors.white70,
-            onPressed: onRename,
-          ),
-        if (onRemove != null)
-          IconButton(
-            tooltip: '删除设备',
-            icon: const Icon(Icons.delete_outline_rounded),
-            color: Colors.white70,
-            onPressed: onRemove,
-          ),
-      ],
+      ),
     );
   }
 }
 
 class RemotePage extends StatefulWidget {
-  const RemotePage({super.key, required this.session});
+  const RemotePage({super.key, required this.session, this.initialPanel});
 
   final PeerSession session;
+
+  /// 从首页文件/聊天/键盘入口进来时直接打开对应面板（'file'/'chat'/'keyboard'）。
+  final String? initialPanel;
 
   @override
   State<RemotePage> createState() => _RemotePageState();
@@ -1991,6 +2180,7 @@ class _RemotePageState extends State<RemotePage> {
   final _videoFocus = FocusNode();
   bool _showKeyboard = false;
   bool _showChat = false;
+  bool _showFile = false;
 
   /// 缩放模式：画面可双指/滚轮缩放平移，不发远端指针。
   bool _zoomMode = false;
@@ -2018,20 +2208,53 @@ class _RemotePageState extends State<RemotePage> {
   PeerSession get session => widget.session;
 
   @override
+  void initState() {
+    super.initState();
+    switch (widget.initialPanel) {
+      case 'file':
+        _showFile = true;
+      case 'chat':
+        _showChat = true;
+      case 'keyboard':
+        _showKeyboard = true;
+    }
+  }
+
+  @override
   void dispose() {
+    // 退出远程页恢复竖屏与系统栏，不把横屏/全屏状态带回首页。
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.portraitUp,
+    ]);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _textController.dispose();
     _chatController.dispose();
     _videoFocus.dispose();
     super.dispose();
   }
 
+  /// 真全屏：藏系统栏 + 藏顶/底栏；退出恢复。不是只藏底栏。
+  void _setFullscreen(bool on) {
+    setState(() => _barsHidden = on);
+    SystemChrome.setEnabledSystemUIMode(
+      on ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+    );
+  }
+
+  void _toastRemote(String message) => _toast(context, message);
+
   Future<void> _sendFile() async {
+    if (!session.isAuthenticated) {
+      _toastRemote('还没连上对方（未完成校验），连上后再发文件');
+      return;
+    }
     try {
       final picked = await FilePicker.pickFiles();
       final file = picked.isEmpty ? null : picked.first;
       if (file == null || file.path == null) return;
       final bytes = await File(file.path!).readAsBytes();
       await session.sendFile(file.name, bytes);
+      if (mounted) _toastRemote('已开始发送 ${file.name}，进度看顶部状态');
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -2044,12 +2267,27 @@ class _RemotePageState extends State<RemotePage> {
   void _sendChat() {
     final text = _chatController.text;
     if (text.trim().isEmpty) return;
+    // sendChat 未鉴权/通道未开时静默丢弃——先在 UI 层判明，
+    // 失败保留文本并提示，绝不假装发出去后清空。
+    if (!session.isAuthenticated) {
+      _toastRemote('还没连上对方，消息未发送（文本已保留）');
+      return;
+    }
+    final before = session.chatLog.length;
     session.sendChat(text);
+    if (session.chatLog.length == before) {
+      _toastRemote('发送失败，通道未就绪（文本已保留，稍后重试）');
+      return;
+    }
     _chatController.clear();
     setState(() {});
   }
 
   void _sendCombo(String key, List<String> modifiers) {
+    if (session.viewOnly) {
+      _toastRemote('当前是仅观看模式，快捷键未发送');
+      return;
+    }
     session.sendInput({
       'kind': 'key',
       'type': 'press',
@@ -2146,23 +2384,43 @@ class _RemotePageState extends State<RemotePage> {
   void _sendText() {
     final text = _textController.text;
     if (text.isEmpty) return;
+    if (session.viewOnly) {
+      _toastRemote('当前是仅观看模式，文本未发送（已保留）');
+      return;
+    }
+    if (!session.isAuthenticated && !session.relayMode) {
+      _toastRemote('还没连上对方，文本未发送（已保留）');
+      return;
+    }
     // 软键盘文本按 Unicode 直接输入（协议 kind: 'text'）。
     session.sendInput({'kind': 'text', 'text': text});
     _textController.clear();
   }
 
   void _sendKey(String key) {
+    if (session.viewOnly) {
+      _toastRemote('当前是仅观看模式，按键未发送');
+      return;
+    }
     session.sendInput({'kind': 'key', 'type': 'press', 'key': key});
   }
 
   void _sendMouseButton(String button) {
-    // 工具栏虚拟鼠标键：在最近一次指针位置单击。
+    if (session.viewOnly) {
+      _toastRemote('当前是仅观看模式，鼠标键未发送');
+      return;
+    }
+    // 触控板模式点在虚拟光标处；否则在最近一次指针位置单击。
     final size = MediaQuery.sizeOf(context);
     session.sendInput({
       'kind': 'mouse',
       'type': 'click',
-      'x': size.width == 0 ? 0.5 : _lastPointerPos.dx / size.width,
-      'y': size.height == 0 ? 0.5 : _lastPointerPos.dy / size.height,
+      'x': _touchpadMode
+          ? _virtualCursor.dx
+          : (size.width == 0 ? 0.5 : _lastPointerPos.dx / size.width),
+      'y': _touchpadMode
+          ? _virtualCursor.dy
+          : (size.height == 0 ? 0.5 : _lastPointerPos.dy / size.height),
       'button': button,
     });
   }
@@ -2190,7 +2448,7 @@ class _RemotePageState extends State<RemotePage> {
       body: SafeArea(
         child: Column(
           children: [
-            _buildTopBar(context),
+            if (!_barsHidden) _buildTopBar(context),
             Expanded(
               child: landscape && !_showKeyboard && !_barsHidden
                   ? Row(
@@ -2216,21 +2474,39 @@ class _RemotePageState extends State<RemotePage> {
   // ---- 参考 App 布局：底部四项工具栏 / 操作面板 / 更多菜单 ----
 
   Widget _mouseCircleButton(String button) {
-    return InkWell(
-      onTap: () => _sendMouseButton(button),
-      customBorder: const CircleBorder(),
-      child: Container(
-        width: 72,
-        height: 72,
-        decoration: BoxDecoration(
-          shape: BoxShape.circle,
-          color: Colors.white.withValues(alpha: 0.16),
-        ),
-        child: Icon(
-          Icons.mouse_rounded,
-          color: Colors.white70,
-          size: 32,
-          semanticLabel: button == 'left' ? '左键' : '右键',
+    final isLeft = button == 'left';
+    return Semantics(
+      button: true,
+      label: isLeft ? '鼠标左键' : '鼠标右键',
+      child: InkWell(
+        onTap: () => _sendMouseButton(button),
+        customBorder: const CircleBorder(),
+        child: Container(
+          width: 72,
+          height: 72,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: Colors.white.withValues(alpha: 0.16),
+            border: Border.all(color: Colors.white24),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              // 左右键图标区分：左键实心左半、右键菜单图标，不再长一样。
+              Icon(
+                isLeft
+                    ? Icons.touch_app_rounded
+                    : Icons.menu_open_rounded,
+                color: Colors.white,
+                size: 28,
+              ),
+              const SizedBox(height: 2),
+              Text(
+                isLeft ? '左键' : '右键',
+                style: const TextStyle(color: Colors.white, fontSize: 13),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2241,18 +2517,24 @@ class _RemotePageState extends State<RemotePage> {
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(12),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 8),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 56),
+          child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
           child: Column(
             mainAxisSize: MainAxisSize.min,
+            mainAxisAlignment: MainAxisAlignment.center,
             children: [
               Icon(icon, color: Colors.white70, size: 24),
               const SizedBox(height: 4),
               Text(
                 label,
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white70, fontSize: 13),
               ),
             ],
+          ),
           ),
         ),
       ),
@@ -2284,9 +2566,16 @@ class _RemotePageState extends State<RemotePage> {
             children: [
               Icon(icon, color: Colors.white, size: 28),
               const SizedBox(height: 8),
-              Text(
-                label,
-                style: const TextStyle(color: Colors.white, fontSize: 14),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: const TextStyle(color: Colors.white, fontSize: 14),
+                  ),
+                ),
               ),
             ],
           ),
@@ -2302,7 +2591,7 @@ class _RemotePageState extends State<RemotePage> {
   ) {
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.12),
         borderRadius: BorderRadius.circular(16),
@@ -2333,17 +2622,26 @@ class _RemotePageState extends State<RemotePage> {
         content: const Text('操作将在对方电脑上真实执行，连接会断开。'),
         actions: [
           TextButton(
+            style: _dialogButtonStyle,
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('取消'),
           ),
           TextButton(
+            style: _dialogButtonStyle,
             onPressed: () => Navigator.pop(ctx, true),
             child: Text(label),
           ),
         ],
       ),
     );
-    if (ok == true) session.sendPowerAction(action);
+    if (ok == true) {
+      if (!session.isAuthenticated) {
+        if (mounted) _toastRemote('还没连上对方，$label指令未发送');
+        return;
+      }
+      session.sendPowerAction(action);
+      if (mounted) _toastRemote('已发送$label指令');
+    }
   }
 
   void _showOperationSheet() {
@@ -2403,12 +2701,19 @@ class _RemotePageState extends State<RemotePage> {
                               _audioOn
                                   ? Icons.volume_up_rounded
                                   : Icons.volume_off_rounded,
-                              '声音',
+                              session.relayMode ? '声音(中继无)' : '声音',
                               () {
+                                if (session.relayMode) {
+                                  // 中继是截图帧、无音频轨，开关无效——明说，不假装。
+                                  _toastRemote(
+                                      '当前是中继模式，没有声音轨，声音开关无效；直连后才有声音');
+                                  return;
+                                }
                                 refresh(() => _audioOn = !_audioOn);
                                 session.setRemoteAudioEnabled(_audioOn);
+                                _toastRemote(_audioOn ? '声音已开' : '声音已关');
                               },
-                              active: _audioOn,
+                              active: _audioOn && !session.relayMode,
                             ),
                             _bigActionButton(
                               Icons.visibility_rounded,
@@ -2426,10 +2731,10 @@ class _RemotePageState extends State<RemotePage> {
                             ),
                             _bigActionButton(
                               Icons.fullscreen_rounded,
-                              '全屏窗口',
+                              '全屏',
                               () {
                                 Navigator.pop(sheetContext);
-                                setState(() => _barsHidden = true);
+                                _setFullscreen(true);
                               },
                             ),
                             _bigActionButton(
@@ -2437,7 +2742,10 @@ class _RemotePageState extends State<RemotePage> {
                               '文件传输',
                               () {
                                 Navigator.pop(sheetContext);
-                                _sendFile();
+                                setState(() {
+                                  _showFile = true;
+                                  _showChat = false;
+                                });
                               },
                             ),
                             _bigActionButton(
@@ -2445,7 +2753,10 @@ class _RemotePageState extends State<RemotePage> {
                               '聊天',
                               () {
                                 Navigator.pop(sheetContext);
-                                setState(() => _showChat = true);
+                                setState(() {
+                                  _showChat = true;
+                                  _showFile = false;
+                                });
                               },
                             ),
                           ],
@@ -2537,7 +2848,9 @@ class _RemotePageState extends State<RemotePage> {
       onTap: onTap,
       borderRadius: BorderRadius.circular(12),
       child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 14),
+        constraints: const BoxConstraints(minHeight: _kMinTouch),
+        alignment: Alignment.center,
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
         decoration: BoxDecoration(
           color: selected
               ? const Color(0xFF2F7BFF)
@@ -2589,27 +2902,47 @@ class _RemotePageState extends State<RemotePage> {
       ),
       child: Column(
         children: [
-          _menuRow(Icons.monitor_rounded, '屏幕（缩放/全屏）', () {
+          _menuRow(
+              Icons.zoom_in_rounded, _zoomMode ? '退出缩放模式' : '缩放模式（双指缩放画面）',
+              () {
             close();
             setState(() => _zoomMode = !_zoomMode);
+            _toastRemote(_zoomMode ? '缩放模式：双指缩放/平移画面' : '已退出缩放模式');
           }),
           const Divider(color: Colors.white12, height: 1),
-          _menuRow(Icons.usb_rounded, '外设（文件/聊天）', () {
+          _menuRow(Icons.fullscreen_rounded, '全屏（藏系统栏与工具栏）', () {
             close();
-            _sendFile();
+            _setFullscreen(true);
+          }),
+          const Divider(color: Colors.white12, height: 1),
+          _menuRow(Icons.folder_copy_rounded, '文件传输', () {
+            close();
+            setState(() {
+              _showFile = true;
+              _showChat = false;
+            });
+          }),
+          const Divider(color: Colors.white12, height: 1),
+          _menuRow(Icons.chat_bubble_outline_rounded, '聊天', () {
+            close();
+            setState(() {
+              _showChat = true;
+              _showFile = false;
+            });
           }),
           const Divider(color: Colors.white12, height: 1),
           _menuRow(
             Icons.shield_rounded,
-            '安全（仅观看）',
+            session.viewOnly ? '仅观看：开（点此恢复控制）' : '仅观看：关（点此只看不控）',
             () {
               close();
               setState(() => session.viewOnly = !session.viewOnly);
+              _toastRemote(session.viewOnly ? '已切到仅观看' : '已恢复可控制');
             },
             color: Colors.orangeAccent,
           ),
           const Divider(color: Colors.white12, height: 1),
-          _menuRow(Icons.build_rounded, '工具（键盘）', () {
+          _menuRow(Icons.keyboard_rounded, '键盘', () {
             close();
             setState(() => _showKeyboard = true);
           }),
@@ -2662,12 +2995,28 @@ class _RemotePageState extends State<RemotePage> {
                     children: [
                       _menuRow(Icons.folder_copy_rounded, '文件传输', () {
                         Navigator.pop(sheetContext);
-                        _sendFile();
+                        setState(() {
+                          _showFile = true;
+                          _showChat = false;
+                        });
                       }),
                       const Divider(color: Colors.white12, height: 1),
-                      _menuRow(Icons.play_circle_outline_rounded, '观看模式', () {
+                      _menuRow(Icons.chat_bubble_outline_rounded, '聊天', () {
                         Navigator.pop(sheetContext);
-                        setState(() => session.viewOnly = true);
+                        setState(() {
+                          _showChat = true;
+                          _showFile = false;
+                        });
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      _menuRow(
+                          Icons.play_circle_outline_rounded,
+                          session.viewOnly ? '观看模式（已开，点此恢复控制）' : '观看模式',
+                          () {
+                        Navigator.pop(sheetContext);
+                        setState(() => session.viewOnly = !session.viewOnly);
+                        _toastRemote(
+                            session.viewOnly ? '已切到仅观看' : '已恢复可控制');
                       }),
                       const Divider(color: Colors.white12, height: 1),
                       _menuRow(Icons.keyboard_rounded, '键盘', () {
@@ -2748,9 +3097,9 @@ class _RemotePageState extends State<RemotePage> {
       child: Opacity(
         opacity: 0.7,
         child: _GlassButton(
-          label: '显示工具栏',
+          label: '退出全屏',
           icon: Icons.fullscreen_exit_rounded,
-          onPressed: () => setState(() => _barsHidden = false),
+          onPressed: () => _setFullscreen(false),
         ),
       ),
     );
@@ -2759,10 +3108,11 @@ class _RemotePageState extends State<RemotePage> {
   /// 横屏右侧竖排工具栏（操作/键盘/显示桌面/展开所有窗口）。
   Widget _buildSideBar(BuildContext context) {
     return Container(
-      width: 84,
+      width: 76,
       color: Colors.black,
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Column(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: SingleChildScrollView(
+        child: Column(
         children: [
           _toolbarItem(Icons.tune_rounded, '操作', _showOperationSheet),
           _toolbarItem(
@@ -2781,101 +3131,89 @@ class _RemotePageState extends State<RemotePage> {
             () => _sendCombo('Tab', ['meta']),
           ),
         ],
+        ),
       ),
     );
   }
 
+  /// 远程顶栏压缩为单行约 56pt：断开 + 状态（可两行省略）+ 文件/聊天/键盘
+  /// 图标钮（各 44pt），不再两行卡片挤占画面约 140pt。
   Widget _buildTopBar(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-      child: _GlassCard(
-        radius: 20,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              children: [
-                AnimatedBuilder(
-                  animation: session,
-                  builder: (_, __) {
-                    final dotColor = switch (session.signalingState) {
-                      SignalingConnectionState.connected => _teal,
-                      SignalingConnectionState.reconnecting => Colors.amber,
-                      SignalingConnectionState.disconnected =>
-                        Colors.redAccent,
-                    };
-                    return Container(
-                      width: 9,
-                      height: 9,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: dotColor,
-                        boxShadow: [
-                          BoxShadow(
-                            color: dotColor,
-                            blurRadius: 10,
-                            spreadRadius: 1,
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: AnimatedBuilder(
-                    animation: session,
-                    builder: (_, __) => Text(
-                      '${session.statusText} · ${session.transportModeText}'
-                      '${session.statsText.isEmpty ? '' : ' · ${session.statsText}'}'
-                      '${session.noticeText.isEmpty ? '' : ' · ${session.noticeText}'}',
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                _GlassButton(
-                  label: '断开',
-                  icon: Icons.call_end_rounded,
-                  onPressed: () async {
-                    await session.hangUp();
-                    if (context.mounted) Navigator.pop(context);
-                  },
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                _GlassButton(
-                  label: '文件',
-                  icon: Icons.attach_file_rounded,
-                  onPressed: _sendFile,
-                ),
-                _GlassButton(
-                  label: '聊天',
-                  icon: Icons.chat_bubble_outline_rounded,
-                  onPressed: () => setState(() => _showChat = !_showChat),
-                ),
-                _GlassButton(
-                  label: '键盘',
-                  icon: Icons.keyboard_rounded,
-                  onPressed: () =>
-                      setState(() => _showKeyboard = !_showKeyboard),
-                ),
-              ],
-            ),
-          ],
+    Widget iconBtn(IconData icon, String tip, bool active, VoidCallback fn) {
+      return IconButton(
+        tooltip: tip,
+        constraints: const BoxConstraints(
+          minWidth: _kMinTouch,
+          minHeight: _kMinTouch,
         ),
+        padding: EdgeInsets.zero,
+        icon: Icon(icon, size: 24, color: active ? _teal : Colors.white),
+        onPressed: fn,
+      );
+    }
+
+    return Container(
+      color: Colors.black,
+      padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
+      child: Row(
+        children: [
+          iconBtn(Icons.call_end_rounded, '断开返回', false, () async {
+            await session.hangUp();
+            if (context.mounted) Navigator.pop(context);
+          }),
+          AnimatedBuilder(
+            animation: session,
+            builder: (_, __) {
+              final dotColor = switch (session.signalingState) {
+                SignalingConnectionState.connected => _teal,
+                SignalingConnectionState.reconnecting => Colors.amber,
+                SignalingConnectionState.disconnected => Colors.redAccent,
+              };
+              return Container(
+                width: 9,
+                height: 9,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: dotColor,
+                ),
+              );
+            },
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: AnimatedBuilder(
+              animation: session,
+              builder: (_, __) => Text(
+                '${session.statusText} · ${session.transportModeText}'
+                '${session.statsText.isEmpty ? '' : ' · ${session.statsText}'}'
+                '${session.noticeText.isEmpty ? '' : ' · ${session.noticeText}'}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  height: 1.25,
+                ),
+              ),
+            ),
+          ),
+          iconBtn(Icons.attach_file_rounded, '文件传输', _showFile, () {
+            setState(() {
+              _showFile = !_showFile;
+              if (_showFile) _showChat = false;
+            });
+          }),
+          iconBtn(Icons.chat_bubble_outline_rounded, '聊天', _showChat, () {
+            setState(() {
+              _showChat = !_showChat;
+              if (_showChat) _showFile = false;
+            });
+          }),
+          iconBtn(Icons.keyboard_rounded, '键盘', _showKeyboard, () {
+            setState(() => _showKeyboard = !_showKeyboard);
+          }),
+        ],
       ),
     );
   }
@@ -2942,6 +3280,7 @@ class _RemotePageState extends State<RemotePage> {
                         .clamp(0, 1),
                   );
                 }
+                if (mounted) setState(() {});
                 session.sendInput({
                   'kind': 'mouse',
                   'type': type,
@@ -3117,6 +3456,32 @@ class _RemotePageState extends State<RemotePage> {
             );
           },
         ),
+        // 触控板可见光标：虚拟光标位置画箭头+圆环，滑动时跟随。
+        if (_touchpadMode && !session.viewOnly)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: Align(
+                alignment: Alignment(
+                  _virtualCursor.dx * 2 - 1,
+                  _virtualCursor.dy * 2 - 1,
+                ),
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: _teal.withValues(alpha: 0.25),
+                    border: Border.all(color: _teal, width: 2),
+                  ),
+                  child: const Icon(
+                    Icons.navigation_rounded,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                ),
+              ),
+            ),
+          ),
         if (_touchpadMode && _showMouseButtons && !session.viewOnly) ...[
           Positioned(
             left: 0,
@@ -3135,8 +3500,8 @@ class _RemotePageState extends State<RemotePage> {
             right: 10,
             bottom: 90,
             child: Container(
-              width: 44,
-              padding: const EdgeInsets.symmetric(vertical: 8),
+              width: 52,
+              padding: const EdgeInsets.symmetric(vertical: 4),
               decoration: BoxDecoration(
                 color: Colors.white.withValues(alpha: 0.14),
                 borderRadius: BorderRadius.circular(22),
@@ -3145,6 +3510,12 @@ class _RemotePageState extends State<RemotePage> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
+                    tooltip: '向上滚动',
+                    constraints: const BoxConstraints(
+                      minWidth: _kMinTouch,
+                      minHeight: _kMinTouch,
+                    ),
+                    padding: EdgeInsets.zero,
                     icon: const Icon(
                       Icons.keyboard_arrow_up_rounded,
                       color: Color(0xFF2F7BFF),
@@ -3153,6 +3524,12 @@ class _RemotePageState extends State<RemotePage> {
                   ),
                   const Icon(Icons.circle, color: Color(0xFF2F7BFF), size: 10),
                   IconButton(
+                    tooltip: '向下滚动',
+                    constraints: const BoxConstraints(
+                      minWidth: _kMinTouch,
+                      minHeight: _kMinTouch,
+                    ),
+                    padding: EdgeInsets.zero,
                     icon: const Icon(
                       Icons.keyboard_arrow_down_rounded,
                       color: Color(0xFF2F7BFF),
@@ -3164,6 +3541,89 @@ class _RemotePageState extends State<RemotePage> {
             ),
           ),
         ],
+        if (_showFile)
+          Positioned(
+            left: 12,
+            top: 12,
+            width: (MediaQuery.sizeOf(context).width * 0.82).clamp(240, 340),
+            child: _GlassCard(
+              radius: 20,
+              padding: const EdgeInsets.all(16),
+              child: AnimatedBuilder(
+                animation: session,
+                builder: (_, __) => Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            '文件传输',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 17,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: '关闭文件面板',
+                          constraints: const BoxConstraints(
+                            minWidth: _kMinTouch,
+                            minHeight: _kMinTouch,
+                          ),
+                          icon: const Icon(Icons.close_rounded,
+                              color: Colors.white),
+                          onPressed: () => setState(() => _showFile = false),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      !session.isAuthenticated
+                          ? '还没连上对方（未完成校验），连上后这里就能发文件。'
+                          : session.relayMode
+                              ? '当前中继模式：文件走直连通道，可能发不通；失败会在这里/顶部提示，不会假装成功。'
+                              : '已连接，可以发送文件；对方确认后接收。',
+                      style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.75),
+                        fontSize: 14,
+                        height: 1.35,
+                      ),
+                    ),
+                    if (session.noticeText.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        session.noticeText,
+                        style: const TextStyle(color: _teal, fontSize: 14),
+                      ),
+                    ],
+                    if (session.lastReceivedFilePath.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      SelectableText(
+                        '最近收到：${session.lastReceivedFilePath}',
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.65),
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    SizedBox(
+                      height: 52,
+                      child: _GlassButton(
+                        label: '选择文件发送',
+                        icon: Icons.upload_file_rounded,
+                        primary: true,
+                        onPressed: session.isAuthenticated ? _sendFile : null,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
         if (_showChat)
           Positioned(
             right: 12,
@@ -3222,6 +3682,21 @@ class _RemotePageState extends State<RemotePage> {
                       ),
                     ),
                   ),
+                  AnimatedBuilder(
+                    animation: session,
+                    builder: (_, __) => session.isAuthenticated
+                        ? const SizedBox(height: 10)
+                        : Padding(
+                            padding: const EdgeInsets.only(top: 10),
+                            child: Text(
+                              '还没连上对方，现在发送会保留文本并提示，不会假装发出。',
+                              style: TextStyle(
+                                color: Colors.amber.withValues(alpha: 0.9),
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                  ),
                   const SizedBox(height: 10),
                   Row(
                     children: [
@@ -3254,7 +3729,7 @@ class _RemotePageState extends State<RemotePage> {
     // 参考 App 底部固定四项工具栏：图标+文字，等宽分布。
     return Container(
       color: Colors.black,
-      padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+      padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
       child: Row(
         children: [
           _toolbarItem(

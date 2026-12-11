@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 import 'dart:io';
 
@@ -18,6 +17,10 @@ class _MiniServer {
   int registerCount = 0;
   bool nonceAfterRegistered = false;
 
+  /// 模拟同号已被占用：每次 register 都回 device_in_use + 新 nonce
+  /// （真实服务器行为），旧客户端会拿新 nonce 立刻重注册死循环。
+  bool deviceInUse = false;
+
   Future<int> start() async {
     _http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _http!.listen((request) async {
@@ -30,6 +33,12 @@ class _MiniServer {
         final msg = jsonDecode(raw as String) as Map<String, dynamic>;
         if (msg['type'] == 'register') {
           registerCount++;
+          if (deviceInUse) {
+            socket.add(jsonEncode({'type': 'error', 'code': 'device_in_use'}));
+            socket.add(
+                jsonEncode({'type': 'auth_nonce', 'nonce': 'freshNonce789'}));
+            return;
+          }
           final id = msg['deviceId'] as String;
           final claim = msg['authClaim'] as String?;
           final proof = msg['authProof'] as String?;
@@ -40,13 +49,15 @@ class _MiniServer {
             registeredId = id;
             socket.add(jsonEncode({'type': 'registered', 'deviceId': id}));
             if (nonceAfterRegistered) {
-              socket.add(jsonEncode({'type': 'auth_nonce', 'nonce': 'extraNonce456'}));
+              socket.add(
+                  jsonEncode({'type': 'auth_nonce', 'nonce': 'extraNonce456'}));
             }
           } else if (proof != null && proof == sha('$known:$nonce')) {
             registeredId = id;
             socket.add(jsonEncode({'type': 'registered', 'deviceId': id}));
             if (nonceAfterRegistered) {
-              socket.add(jsonEncode({'type': 'auth_nonce', 'nonce': 'extraNonce456'}));
+              socket.add(
+                  jsonEncode({'type': 'auth_nonce', 'nonce': 'extraNonce456'}));
             }
           } else {
             socket.add(
@@ -91,8 +102,7 @@ void main() {
     await server.stop();
   });
 
-  test('wrong proof is rejected and client stops in disconnected',
-      () async {
+  test('wrong proof is rejected and client stops in disconnected', () async {
     final server = _MiniServer();
     final port = await server.start();
     server.claims['123456789'] = 'real-claim';
@@ -128,6 +138,51 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 800));
     expect(server.registerCount, 1);
     expect(signaling.connectionState, SignalingConnectionState.connected);
+    await signaling.close();
+    await server.stop();
+  });
+
+  test('repeated connect with same device id is idempotent', () async {
+    final server = _MiniServer();
+    final port = await server.start();
+    const claim = 'test-claim-value';
+    final signaling = WebSocketSignaling(
+      'ws://127.0.0.1:$port',
+      authClaim: () => claim,
+      authProof: (nonce) => sha('$claim:$nonce'),
+    );
+    final connected = signaling.connectionStates
+        .firstWhere((s) => s == SignalingConnectionState.connected)
+        .timeout(const Duration(seconds: 5));
+    // 连接中与已连接后重复调用都不许新开 socket 同号注册顶号。
+    final first = signaling.connect('123456789');
+    await signaling.connect('123456789');
+    await first;
+    await connected;
+    await signaling.connect('123456789');
+    await signaling.connect('123456789');
+    await Future<void>.delayed(const Duration(milliseconds: 500));
+    expect(server.registerCount, 1);
+    expect(signaling.connectionState, SignalingConnectionState.connected);
+    await signaling.close();
+    await server.stop();
+  });
+
+  test('device_in_use does not re-register on the fresh nonce', () async {
+    final server = _MiniServer()..deviceInUse = true;
+    final port = await server.start();
+    const claim = 'test-claim-value';
+    final signaling = WebSocketSignaling(
+      'ws://127.0.0.1:$port',
+      authClaim: () => claim,
+      authProof: (nonce) => sha('$claim:$nonce'),
+    );
+    await signaling.connect('123456789');
+    // 旧版：error 清闩锁 + 随附 nonce 立刻重注册，几秒一轮死循环。
+    // 新版：断开长退避，窗口内只注册一次。
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    expect(server.registerCount, 1);
+    expect(signaling.connectionState, SignalingConnectionState.reconnecting);
     await signaling.close();
     await server.stop();
   });

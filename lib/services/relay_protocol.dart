@@ -65,6 +65,22 @@ RelayFrame? parseRelayFrame(Map<String, dynamic> msg) {
   }
 }
 
+/// 主控端是否接受该帧序号：只收比已收序号更新的帧。
+/// 新会话时已收序号重置为 0，被控发送序号也从 1 重新开始；
+/// 同一会话内被控重新鉴权不重置发送序号，避免帧被判旧丢弃。
+bool isNewerRelaySeq(int seq, int lastAcceptedSeq) => seq > lastAcceptedSeq;
+
+/// 帧超限时的降宽重试序列：从当前目标宽逐级降到 480，
+/// 不静默丢帧（旧版降质仍超限就直接 return，一帧不发）。
+List<int> relayDownscaleWidths(int startWidth) {
+  const steps = [1600, 1280, 1024, 800, 640, 480];
+  final widths = <int>[
+    if (!steps.contains(startWidth)) startWidth,
+    ...steps.where((w) => w <= startWidth),
+  ];
+  return widths.isEmpty ? const [480] : widths;
+}
+
 /// 自适应档位：编码慢/帧太大就降宽降质，快且小才缓慢升档。
 /// 返回 (目标宽度, JPEG 质量)。
 (int, int) adaptRelayQuality({

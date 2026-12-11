@@ -204,16 +204,62 @@ class PeerSession extends ChangeNotifier {
   int relayFrameHeight = 0;
   double relayFps = 0;
   bool _relayAuthenticated = false;
+
+  /// 本会话已请求过中继（hello 已发）。只防重复触发，不再当一次性闩锁：
+  /// 无帧看门狗可绕过它重发 hello，断开/新会话必须重置（见
+  /// [_resetRelayState]），否则第二次连接永远切不了中继。
   bool _relayRequested = false;
+
+  /// 中继鉴权被拒（密码错等）：看门狗停手，避免拿错密码刷 hello；
+  /// 新会话重置。
+  bool _relayAuthFailed = false;
   String _relayChallenge = '';
   Timer? _relayTimer;
-  Timer? _relayFallbackTimer;
+
+  /// 无画面看门狗（主控端）：连接后周期检查直连是否真出帧，
+  /// 没画面就启动/重发中继——以“有没有画面”为准，不以鉴权为准。
+  Timer? _pictureWatchdogTimer;
+
+  /// 本机作为主控的会话进行中（connectTo 置位，挂断/bye/拆会话清掉），
+  /// 看门狗只在这期间工作，挂断后不许把会话复活。
+  bool _viewerSessionActive = false;
+  DateTime? _viewerSessionStartedAt;
+  DateTime? _lastRelayHelloAt;
+  DateTime? _lastRelayFrameAt;
+  DateTime? _lastRelayDropLogAt;
+
+  /// 直连真出帧证据：renderer 宽>0，或 getStats 的 framesDecoded 在涨。
+  bool _directVideoSeen = false;
+  bool _directStatsSeen = false;
+  int _lastFramesDecoded = 0;
+  int _lastFramesEncoded = 0;
+  DateTime? _lastDirectFrameAt;
+  DateTime? _lastStatsLogAt;
+
   bool _relayCaptureBusy = false;
-  int _relaySeq = 0;
+  DateTime? _relayCaptureBusySince;
+
+  /// 抓帧代次：抓帧超时强制释放闩锁时递增，迟到的旧抓帧凭代次作废，
+  /// 不许把过期帧发出去、也不许清掉新抓帧的闩锁。
+  int _relayCaptureGeneration = 0;
+  int _relayCaptureFailures = 0;
+
+  /// 中继帧序号拆分：被控发送序号与主控接收序号互不干扰。
+  /// 旧版共用一个 _relaySeq：主控第二次连接时残留的大序号会把
+  /// 被控新会话从 1 开始的帧全部判成旧帧丢弃。
+  int _relayTxSeq = 0;
+  int _relayRxSeq = 0;
   int _relayWidth = 1280;
   int _relayQuality = 58;
   int _relayFramesReceived = 0;
   DateTime? _relayFpsWindowStart;
+
+  /// 两端帧数/字节计数（节流日志用，断开/新会话重置）。
+  int _relayTxFrames = 0;
+  int _relayTxBytes = 0;
+  int _relayRxFrames = 0;
+  int _relayRxBytes = 0;
+  int _relayRxDropped = 0;
 
   String get transportModeText => relayMode
       ? '中继模式（低帧率${relayFps > 0 ? ' ${relayFps.toStringAsFixed(1)}fps' : ''}）'
@@ -340,15 +386,23 @@ class PeerSession extends ChangeNotifier {
       });
     };
     pc.onTrack = (event) {
+      // onTrack 只说明轨道协商到了，不等于有画面：0.2.4 真机就是
+      // tracks=1、ICE Completed 但一帧没出。绝不在这里停中继，
+      // 直连真出首帧（videoWidth>0 / framesDecoded 增长）才由
+      // 无画面看门狗停中继接管。
+      DiaryLog.instance.add(
+          'onTrack kind=${event.track.kind} streams=${event.streams.length} '
+          'renderer宽=${remoteRenderer.videoWidth}');
       if (event.streams.isNotEmpty) {
         remoteRenderer.srcObject = event.streams.first;
-        if (relayMode) {
-          // 直连接管：停中继帧流，UI 切回高清直连画面。
-          relayMode = false;
-          signaling.send(_remoteId, {'kind': 'relay_stop', 'v': 1});
-          DiaryLog.instance.add('直连接管，停止中继');
+        if (!relayMode) {
+          _setState(
+            _authenticated
+                ? SessionState.connected
+                : SessionState.authenticating,
+            _authenticated ? '校验通过，等待画面…' : '收到画面轨道，校验密码…',
+          );
         }
-        _setState(SessionState.connected, '已连接，正在观看（直连）');
       }
     };
     pc.onIceConnectionState = (s) {
@@ -389,6 +443,9 @@ class PeerSession extends ChangeNotifier {
               SessionState.connected, _isHost ? '已连接，正在共享屏幕' : '已连接，正在观看');
         }
         _startStats();
+        // ICE 通了不等于有画面：主控端确保无画面看门狗在跑，
+        // 鉴权已过但 videoWidth 仍为 0 时照样切中继。
+        if (!_isHost) _startPictureWatchdog();
         // 协商完成后编码参数才稳定，再补设一次（共享前设的可能被拒）。
         final sender = _videoSender;
         if (sender != null) {
@@ -450,6 +507,8 @@ class PeerSession extends ChangeNotifier {
       final report = await pc.getStats();
       var bytes = 0;
       var isVideoBytes = false;
+      var framesDecoded = -1;
+      var framesEncoded = -1;
       for (final stat in report) {
         final values = stat.values;
         if (stat.type == 'candidate-pair') {
@@ -465,6 +524,10 @@ class PeerSession extends ChangeNotifier {
             }
             final fps = values['framesPerSecond'];
             if (fps is num) statsFps = fps.toDouble();
+            final decoded = values['framesDecoded'];
+            if (decoded is num) framesDecoded = decoded.toInt();
+            final encoded = values['framesEncoded'];
+            if (encoded is num) framesEncoded = encoded.toInt();
           }
         } else if (stat.type == 'track' || stat.type == 'media-source') {
           final w = values['frameWidth'];
@@ -479,6 +542,40 @@ class PeerSession extends ChangeNotifier {
       if (rendererWidth > 0) {
         statsWidth = rendererWidth;
         statsHeight = remoteRenderer.videoHeight;
+        if (!_directVideoSeen) {
+          _directVideoSeen = true;
+          _lastDirectFrameAt = DateTime.now();
+          DiaryLog.instance.add(
+              '直连首帧证据 renderer=${rendererWidth}x${remoteRenderer.videoHeight}');
+        }
+      }
+      // framesDecoded 增长是主控端最硬的出帧证据；停涨即画面冻结，
+      // 看门狗据此判断直连是否还“活着”。
+      if (framesDecoded >= 0) {
+        _directStatsSeen = true;
+        if (framesDecoded > _lastFramesDecoded) {
+          if (!_directVideoSeen) {
+            DiaryLog.instance.add('直连首帧证据 framesDecoded=$framesDecoded');
+          }
+          _directVideoSeen = true;
+          _lastDirectFrameAt = DateTime.now();
+        }
+        _lastFramesDecoded = framesDecoded;
+      }
+      if (framesEncoded >= 0) _lastFramesEncoded = framesEncoded;
+      // 两端帧数/字节节流日志（10 秒一条）：出问题时能分清是
+      // 被控没发、主控没收，还是收了没解码。
+      final nowLog = DateTime.now();
+      if (_lastStatsLogAt == null ||
+          nowLog.difference(_lastStatsLogAt!).inSeconds >= 10) {
+        _lastStatsLogAt = nowLog;
+        DiaryLog.instance.add(_isHost
+            ? '直连出站 framesEncoded=$_lastFramesEncoded bytes=$bytes '
+                '中继出站帧=$_relayTxFrames 字节=$_relayTxBytes'
+            : '直连入站 framesDecoded=$_lastFramesDecoded bytes=$bytes '
+                'renderer宽=$rendererWidth '
+                '中继入站帧=$_relayRxFrames 字节=$_relayRxBytes '
+                '丢弃=$_relayRxDropped');
       }
       if (isVideoBytes && _statsLastAt != null) {
         final seconds =
@@ -548,6 +645,10 @@ class PeerSession extends ChangeNotifier {
     await _teardownPeer();
     _isHost = false;
     _authenticated = false;
+    // 新会话：中继闩锁/序号/计数全部重置，上一场残留不许影响这一场。
+    _resetRelayState();
+    _viewerSessionActive = true;
+    _viewerSessionStartedAt = DateTime.now();
     _remoteId = remoteId.replaceAll(' ', '');
     _remotePassword = password;
     DiaryLog.instance.add('发起连接 对方=$_remoteId');
@@ -570,20 +671,24 @@ class PeerSession extends ChangeNotifier {
     final offer = await _pc!.createOffer();
     await _pc!.setLocalDescription(offer);
     signaling.send(_remoteId, {'kind': 'offer', 'v': 1, 'sdp': offer.toMap()});
-    // 8 秒内直连鉴权没走通就并行启动中继，先看到画面再说；
-    // 直连随后通了会自动接管并停中继。
-    _relayFallbackTimer?.cancel();
-    _relayFallbackTimer = Timer(const Duration(seconds: 8), () {
-      if (!_authenticated && !relayMode && state != SessionState.idle) {
-        _startRelayFallback(reason: '直连超时');
-      }
-    });
+    // 无画面看门狗：以“有没有画面”为准，不以鉴权为准。
+    // 旧版条件是 !_authenticated，0.2.4 真机鉴权过了、ICE 也通了，
+    // 却一帧没出，于是永远不切中继、手机黑屏。看门狗周期检查
+    // videoWidth/framesDecoded 与中继帧，任一出画面即停手；
+    // 直连真出首帧才停中继。
+    _startPictureWatchdog();
     _connectTimer?.cancel();
-    _connectTimer = Timer(const Duration(seconds: 40), () {
-      if (!_authenticated && !relayMode && state != SessionState.connected) {
-        DiaryLog.instance.add('连接超时，未收到鉴权/画面');
-        DiaryLog.instance.autoUpload('连接超时');
-        _setState(SessionState.failed, '连接超时：对方未响应或 P2P 未打通');
+    _connectTimer = Timer(const Duration(seconds: 45), () {
+      final hasPicture = _directVideoSeen || _lastRelayFrameAt != null;
+      if (_viewerSessionActive && !hasPicture) {
+        DiaryLog.instance.add('连接超时：45秒无任何画面 '
+            '鉴权=$_authenticated renderer宽=${remoteRenderer.videoWidth} '
+            '中继入站帧=$_relayRxFrames 丢弃=$_relayRxDropped');
+        DiaryLog.instance.autoUpload('连接超时无画面');
+        _viewerSessionActive = false;
+        _pictureWatchdogTimer?.cancel();
+        _pictureWatchdogTimer = null;
+        _setState(SessionState.failed, '连接超时：一直没有画面（直连与中继均无帧）');
       }
     });
   }
@@ -609,10 +714,6 @@ class PeerSession extends ChangeNotifier {
         case 'bye':
           // 对端主动挂断：拆本地资源回在线待机，不必等连接状态超时。
           if (from == _remoteId) {
-            _stopRelayCapture();
-            relayMode = false;
-            _relayAuthenticated = false;
-            _relayRequested = false;
             await _teardownPeer();
             _setState(SessionState.idle, '对方已断开，在线等待连接');
           }
@@ -630,6 +731,7 @@ class PeerSession extends ChangeNotifier {
             await _teardownPeer();
             _isHost = true;
             _authenticated = false;
+            _resetRelayState();
             _remoteId = from;
             _setState(SessionState.authenticating, '收到连接请求，校验密码…');
             _pc = await _createPeer();
@@ -679,7 +781,8 @@ class PeerSession extends ChangeNotifier {
             if (msg['ok'] == true) {
               relayMode = true;
               _authenticated = true;
-              _connectTimer?.cancel();
+              DiaryLog.instance.add('中继鉴权通过，等待首帧 '
+                  '（无帧看门狗将周期重发 relay_hello）');
               _setState(SessionState.connected, '中继模式（低帧率），等待画面…');
               unawaited(ConnectionHistory.record(
                 remoteId: _remoteId,
@@ -690,20 +793,43 @@ class PeerSession extends ChangeNotifier {
             } else {
               relayMode = false;
               _relayRequested = false;
-              _setState(
-                  SessionState.failed, '${msg['reason'] ?? '中继鉴权失败'}');
+              // 鉴权被拒后看门狗停手，不拿错密码周期刷 hello。
+              _relayAuthFailed = true;
+              DiaryLog.instance.add('中继鉴权失败 ${msg['reason'] ?? ''}');
+              _setState(SessionState.failed, '${msg['reason'] ?? '中继鉴权失败'}');
             }
           }
           break;
         case 'relay_frame':
           if (!_isHost && from == _remoteId) {
             final frame = parseRelayFrame(msg);
-            if (frame != null && frame.seq >= _relaySeq) {
-              _relaySeq = frame.seq;
+            if (frame == null) {
+              _relayRxDropped++;
+              _logRelayDropThrottled('中继坏帧丢弃 seq=${msg['seq']}');
+            } else if (!isNewerRelaySeq(frame.seq, _relayRxSeq)) {
+              // 旧帧/重帧丢弃并留痕：序号残留问题就是这样被发现的，
+              // 不许再静默吞掉。
+              _relayRxDropped++;
+              _logRelayDropThrottled(
+                  '中继旧帧丢弃 seq=${frame.seq} 已收序号=$_relayRxSeq');
+            } else {
+              _relayRxSeq = frame.seq;
               relayFrame = frame.jpeg;
               relayFrameWidth = frame.width;
               relayFrameHeight = frame.height;
-              relayMode = true;
+              // 直连已真出帧时迟到的中继帧不许把 UI 切回中继。
+              if (!_directPictureLive) relayMode = true;
+              _relayRxFrames++;
+              _relayRxBytes += frame.jpeg.length;
+              _lastRelayFrameAt = DateTime.now();
+              if (_relayRxFrames == 1) {
+                DiaryLog.instance.add('中继首帧到达 seq=${frame.seq} '
+                    '${frame.width}x${frame.height} ${frame.jpeg.length}字节');
+              } else if (_relayRxFrames % 10 == 0) {
+                DiaryLog.instance.add('中继入站帧=$_relayRxFrames '
+                    '字节=$_relayRxBytes seq=${frame.seq} '
+                    '丢弃=$_relayRxDropped');
+              }
               _relayFramesReceived++;
               final now = DateTime.now();
               _relayFpsWindowStart ??= now;
@@ -748,8 +874,15 @@ class PeerSession extends ChangeNotifier {
           break;
         case 'relay_stop':
           if (from == _remoteId) {
+            DiaryLog.instance.add('收到 relay_stop host=$_isHost');
             _stopRelayCapture();
-            if (_isHost) _relayAuthenticated = false;
+            if (_isHost) {
+              _relayAuthenticated = false;
+            } else {
+              // 主控收到停中继：清请求闩锁，无画面时看门狗可重新请求。
+              relayMode = false;
+              _relayRequested = false;
+            }
           }
           break;
         case 'ice':
@@ -1026,10 +1159,14 @@ class PeerSession extends ChangeNotifier {
 
   /// 密码校验通过后才开剪贴板与文件传输。
   Future<void> _onAuthenticated() async {
-    _connectTimer?.cancel();
+    // 主控端不取消连接计时：鉴权过不等于有画面，45 秒无帧仍要报错；
+    // 出画面后计时回调自己会放行。被控端无此计时，直接取消。
+    if (_isHost) _connectTimer?.cancel();
     _authenticated = true;
     fileTransfer.enabled = allowFiles && sessionAllowFiles;
     if (clipboardEnabled) await clipboardSync.start();
+    // 鉴权后更要盯画面：已鉴权但无帧正是 0.2.4 黑屏的形态。
+    if (!_isHost) _startPictureWatchdog();
   }
 
   /// Android 被控：无障碍没开就只能看不能控，第一时间告诉两端，
@@ -1125,7 +1262,8 @@ class PeerSession extends ChangeNotifier {
       qualityPreset = await QualitySettings.load();
       // 中继已在捕获时复用同一路流，不重复采集。
       _localStream ??= await _captureDisplay();
-      DiaryLog.instance.add('屏幕捕获成功 tracks=${_localStream!.getTracks().length}');
+      DiaryLog.instance
+          .add('屏幕捕获成功 tracks=${_localStream!.getTracks().length}');
       // 等授权期间已挂断：停掉刚拿到的流，不往已关闭的 pc 上加轨道。
       if (_pc != pc) {
         for (final track in _localStream!.getTracks()) {
@@ -1240,8 +1378,12 @@ class PeerSession extends ChangeNotifier {
   /// 释放本次会话的 peer 资源；信令保持在线，可继续被连/再连。
   Future<void> _teardownPeer() async {
     _connectTimer?.cancel();
-    _relayFallbackTimer?.cancel();
-    _stopRelayCapture();
+    _pictureWatchdogTimer?.cancel();
+    _pictureWatchdogTimer = null;
+    _viewerSessionActive = false;
+    _viewerSessionStartedAt = null;
+    // 断开即重置全部中继闩锁/序号/计数：下一场连接从干净状态开始。
+    _resetRelayState();
     _iceGraceTimer?.cancel();
     _stopStats();
     _remoteDescriptionSet = false;
@@ -1320,24 +1462,156 @@ class PeerSession extends ChangeNotifier {
         ));
       }
     }
-    _stopRelayCapture();
-    relayMode = false;
-    relayFrame = null;
-    _relayAuthenticated = false;
-    _relayRequested = false;
+    // 中继状态由 _teardownPeer 统一重置（含帧/序号/闩锁）。
     await _teardownPeer();
     _setState(endState, endText);
   }
 
   // ---- wss 中继保底 ----
 
+  /// 重置全部中继状态：闩锁、双向序号、计数、帧缓存、直连证据。
+  /// 断开（hangUp/bye/teardown）与新会话（connectTo/offer/新
+  /// relay_hello）都必须走这里，残留状态曾让第二次连接无画面。
+  void _resetRelayState() {
+    _stopRelayCapture();
+    relayMode = false;
+    relayFrame = null;
+    relayFrameWidth = 0;
+    relayFrameHeight = 0;
+    relayFps = 0;
+    _relayAuthenticated = false;
+    _relayRequested = false;
+    _relayAuthFailed = false;
+    _relayChallenge = '';
+    _relayTxSeq = 0;
+    _relayRxSeq = 0;
+    _relayTxFrames = 0;
+    _relayTxBytes = 0;
+    _relayRxFrames = 0;
+    _relayRxBytes = 0;
+    _relayRxDropped = 0;
+    _relayFramesReceived = 0;
+    _relayFpsWindowStart = null;
+    _relayCaptureFailures = 0;
+    _lastRelayHelloAt = null;
+    _lastRelayFrameAt = null;
+    _lastRelayDropLogAt = null;
+    _directVideoSeen = false;
+    _directStatsSeen = false;
+    _lastFramesDecoded = 0;
+    _lastFramesEncoded = 0;
+    _lastDirectFrameAt = null;
+    _lastStatsLogAt = null;
+    _relayWidth = 1280;
+    _relayQuality = 58;
+  }
+
+  /// 直连画面是否“活着”：有 stats 时以 framesDecoded 近 10 秒内
+  /// 增长为准（防冻结帧冒充有画面）；无 stats 时退化为
+  /// renderer 宽>0。
+  bool get _directPictureLive {
+    if (!_directVideoSeen && remoteRenderer.videoWidth <= 0) return false;
+    if (_directStatsSeen) {
+      final last = _lastDirectFrameAt;
+      return last != null && DateTime.now().difference(last).inSeconds < 10;
+    }
+    return remoteRenderer.videoWidth > 0 || _directVideoSeen;
+  }
+
+  bool get _relayPictureLive {
+    final last = _lastRelayFrameAt;
+    return last != null && DateTime.now().difference(last).inSeconds < 6;
+  }
+
+  void _logRelayDropThrottled(String message) {
+    final now = DateTime.now();
+    if (_lastRelayDropLogAt != null &&
+        now.difference(_lastRelayDropLogAt!).inSeconds < 5) {
+      return;
+    }
+    _lastRelayDropLogAt = now;
+    DiaryLog.instance.add('$message（累计丢弃=$_relayRxDropped）');
+  }
+
+  /// 启动无画面看门狗（主控端，幂等）：连接后每 2 秒检查一次。
+  void _startPictureWatchdog() {
+    if (_isHost || _disposed || !_viewerSessionActive) return;
+    if (_pictureWatchdogTimer != null) return;
+    _pictureWatchdogTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      _checkPictureWatchdog();
+    });
+  }
+
+  /// 无画面看门狗本体：以画面为准，不以鉴权/ICE/onTrack 为准。
+  ///
+  /// - 直连真出帧且活着：停中继（只停一次，清请求闩锁以便直连
+  ///   后续冻结时能重新请求）。
+  /// - 中继帧在流：什么都不做。
+  /// - 两边都没画面：给直连 4 秒宽限后启动中继（哪怕已鉴权）；
+  ///   已请求但无帧（hello 丢失/被控没发帧/鉴权后无首帧）时，
+  ///   每 4 秒重发 relay_hello，直到出帧或鉴权被拒。
+  void _checkPictureWatchdog() {
+    if (_disposed || _isHost || !_viewerSessionActive) return;
+    if (state == SessionState.idle || state == SessionState.failed) return;
+    if (_directPictureLive) {
+      if (relayMode || _relayRequested) {
+        relayMode = false;
+        _relayRequested = false;
+        if (_remoteId.isNotEmpty) {
+          signaling.send(_remoteId, {'kind': 'relay_stop', 'v': 1});
+        }
+        DiaryLog.instance.add('直连真出首帧，停止中继 '
+            'renderer宽=${remoteRenderer.videoWidth} '
+            'framesDecoded=$_lastFramesDecoded');
+        _setState(SessionState.connected, '已连接，正在观看（直连）');
+      }
+      return;
+    }
+    if (_relayPictureLive) return;
+    if (_relayAuthFailed) return;
+    final startedAt = _viewerSessionStartedAt;
+    final elapsedMs = startedAt == null
+        ? 999999
+        : DateTime.now().difference(startedAt).inMilliseconds;
+    // 直连宽限：刚发起连接先给直连 4 秒，超时无画面立即并行中继。
+    if (!_relayRequested && elapsedMs < 4000) return;
+    if (!_relayRequested) {
+      _startRelayFallback(reason: _authenticated ? '已鉴权但无画面' : '直连无画面');
+      return;
+    }
+    // 已请求中继但仍无帧：周期重发 hello（旧版只发一次，
+    // hello/挑战/首帧任一环节丢了就永远黑屏）。
+    final lastHello = _lastRelayHelloAt;
+    if (lastHello == null ||
+        DateTime.now().difference(lastHello).inSeconds >= 4) {
+      DiaryLog.instance.add('中继无帧，重发 relay_hello '
+          '鉴权=$_authenticated 中继入站帧=$_relayRxFrames '
+          'renderer宽=${remoteRenderer.videoWidth}');
+      _sendRelayHello();
+    }
+  }
+
+  void _sendRelayHello() {
+    _relayRequested = true;
+    _lastRelayHelloAt = DateTime.now();
+    signaling.send(_remoteId, {'kind': 'relay_hello', 'v': 1});
+  }
+
   void _startRelayFallback({required String reason}) {
     if (_isHost || _remoteId.isEmpty || _relayRequested) return;
-    if (signalingState != SignalingConnectionState.connected) return;
-    _relayRequested = true;
-    DiaryLog.instance.add('启动中继保底：$reason');
-    _setState(SessionState.connecting, '$reason，切换中继模式…');
-    signaling.send(_remoteId, {'kind': 'relay_hello', 'v': 1});
+    if (_relayAuthFailed) return;
+    if (signalingState != SignalingConnectionState.connected) {
+      _logRelayDropThrottled('想启动中继但信令未连接（$reason），等信令恢复后看门狗重试');
+      return;
+    }
+    DiaryLog.instance.add('启动中继保底：$reason '
+        '鉴权=$_authenticated renderer宽=${remoteRenderer.videoWidth}');
+    _setState(
+      _authenticated ? SessionState.connected : SessionState.connecting,
+      '$reason，切换中继模式…',
+    );
+    _sendRelayHello();
+    _startPictureWatchdog();
   }
 
   Future<void> _onRelayHello(String from) async {
@@ -1351,6 +1625,10 @@ class PeerSession extends ChangeNotifier {
       });
       return;
     }
+    if (from != _remoteId) {
+      // 新对端的新中继会话：旧闩锁/序号/计数不许带过来。
+      _resetRelayState();
+    }
     _isHost = true;
     _remoteId = from;
     _relayChallenge = identity.makeChallenge();
@@ -1359,7 +1637,8 @@ class PeerSession extends ChangeNotifier {
       'v': 1,
       'challenge': _relayChallenge,
     });
-    DiaryLog.instance.add('收到中继请求 from=$from');
+    DiaryLog.instance.add('收到中继请求 from=$from '
+        '已鉴权=$_relayAuthenticated 出站帧=$_relayTxFrames');
   }
 
   Future<void> _onRelayAuth(String from, String response) async {
@@ -1409,46 +1688,124 @@ class PeerSession extends ChangeNotifier {
   }
 
   void _startRelayCapture() {
+    // 不重置 _relayTxSeq：同一会话内重发 hello/重新鉴权后继续编号，
+    // 否则主控会把从 1 重来的帧判成旧帧全部丢弃。序号只在
+    // 新会话/断开时由 _resetRelayState 清零。
+    final alreadyRunning = _relayTimer != null;
     _relayTimer?.cancel();
-    _relaySeq = 0;
     _relayTimer = Timer.periodic(relayFrameInterval, (_) {
+      // busy 闩锁看门狗：抓帧卡死超过 6 秒强制释放并作废该代，
+      // 不许一帧卡死整场中继再无帧（旧版闩锁无超时）。
+      if (_relayCaptureBusy &&
+          _relayCaptureBusySince != null &&
+          DateTime.now().difference(_relayCaptureBusySince!).inSeconds >= 6) {
+        DiaryLog.instance.add('中继抓帧超时>6秒，强制释放闩锁 '
+            'gen=$_relayCaptureGeneration 出站帧=$_relayTxFrames');
+        _relayCaptureGeneration++;
+        _relayCaptureBusy = false;
+        _relayCaptureBusySince = null;
+      }
       unawaited(_captureRelayFrame());
     });
+    DiaryLog.instance.add('中继帧流${alreadyRunning ? '重启' : '启动'} '
+        'txSeq=$_relayTxSeq 宽=$_relayWidth 质=$_relayQuality');
     unawaited(_captureRelayFrame());
   }
 
   void _stopRelayCapture() {
+    final wasRunning = _relayTimer != null;
     _relayTimer?.cancel();
     _relayTimer = null;
+    _relayCaptureGeneration++;
+    _relayCaptureBusy = false;
+    _relayCaptureBusySince = null;
+    if (wasRunning || _relayTxFrames > 0) {
+      DiaryLog.instance.add('中继帧流停止 出站帧=$_relayTxFrames '
+          '字节=$_relayTxBytes txSeq=$_relayTxSeq');
+    }
+  }
+
+  void _logCaptureFailure(String reason) {
+    _relayCaptureFailures++;
+    // 首错必记，之后每 10 次记一次：全路径留痕但不刷爆日志环。
+    if (_relayCaptureFailures == 1 || _relayCaptureFailures % 10 == 0) {
+      DiaryLog.instance.add('中继抓帧失败（第$_relayCaptureFailures次）：$reason');
+    }
   }
 
   Future<void> _captureRelayFrame() async {
     if (_relayCaptureBusy || !_relayAuthenticated || _disposed) return;
     _relayCaptureBusy = true;
+    _relayCaptureBusySince = DateTime.now();
+    final generation = _relayCaptureGeneration;
     final sw = Stopwatch()..start();
     try {
-      _localStream ??= await _captureDisplay();
-      final tracks = _localStream!
-          .getVideoTracks()
-          .where((t) => t.enabled)
-          .toList();
-      if (tracks.isEmpty) return;
-      final buffer = await tracks.first.captureFrame();
-      final png = buffer.asUint8List();
-      final decoded = img.decodePng(png);
-      if (decoded == null) return;
-      var image = decoded;
-      if (image.width > _relayWidth) {
-        image = img.copyResize(image, width: _relayWidth);
+      _localStream ??=
+          await _captureDisplay().timeout(const Duration(seconds: 8));
+      if (generation != _relayCaptureGeneration) return;
+      final tracks =
+          _localStream!.getVideoTracks().where((t) => t.enabled).toList();
+      if (tracks.isEmpty) {
+        _logCaptureFailure('无可用视频轨 tracks=${_localStream!.getTracks().length}');
+        return;
       }
-      var quality = _relayQuality;
-      var jpeg = img.encodeJpg(image, quality: quality);
-      // 超限就降质重编，保证单帧不超服务器上限。
-      while (jpeg.length > relayMaxJpegBytes && quality > 34) {
-        quality -= 8;
-        jpeg = img.encodeJpg(image, quality: quality);
+      final buffer =
+          await tracks.first.captureFrame().timeout(const Duration(seconds: 5));
+      if (generation != _relayCaptureGeneration) {
+        DiaryLog.instance.add('中继抓帧迟到作废 gen=$generation');
+        return;
       }
-      if (jpeg.length > relayMaxJpegBytes) return;
+      final raw = buffer.asUint8List();
+      if (raw.isEmpty) {
+        _logCaptureFailure('captureFrame 返回空缓冲');
+        return;
+      }
+      // decodeImage 按魔数识别 PNG/JPEG/BMP/WebP 等格式，
+      // 不再假设 captureFrame 必给 PNG（各平台实现不一致，
+      // 旧版 decodePng 失败静默 return，一帧都发不出去）。
+      final decoded = img.decodeImage(raw);
+      if (decoded == null) {
+        final magic = raw
+            .take(8)
+            .map((b) => b.toRadixString(16).padLeft(2, '0'))
+            .join(' ');
+        _logCaptureFailure('无法解码抓帧 字节=${raw.length} 魔数=$magic');
+        return;
+      }
+      // 超限先降质、再降宽重试，直到塞进服务器上限；
+      // 实在塞不进才丢帧，且必须留痕并把目标宽度降下来。
+      img.Image? image;
+      Uint8List? jpeg;
+      var usedQuality = _relayQuality;
+      for (final width in relayDownscaleWidths(_relayWidth)) {
+        final candidate = decoded.width > width
+            ? img.copyResize(decoded, width: width)
+            : decoded;
+        var quality = _relayQuality;
+        var encoded = img.encodeJpg(candidate, quality: quality);
+        while (encoded.length > relayMaxJpegBytes && quality > 34) {
+          quality -= 8;
+          encoded = img.encodeJpg(candidate, quality: quality);
+        }
+        if (encoded.length <= relayMaxJpegBytes) {
+          image = candidate;
+          jpeg = encoded;
+          usedQuality = quality;
+          if (width < _relayWidth) {
+            DiaryLog.instance.add('中继帧超限降宽 $_relayWidth->$width '
+                '质=$quality 字节=${encoded.length}');
+            _relayWidth = width;
+          }
+          break;
+        }
+      }
+      if (image == null || jpeg == null) {
+        _logCaptureFailure('帧降到最小宽仍超限 '
+            '源=${decoded.width}x${decoded.height} 上限=$relayMaxJpegBytes');
+        _relayWidth = 480;
+        _relayQuality = 38;
+        return;
+      }
       final adapted = adaptRelayQuality(
         width: _relayWidth,
         quality: _relayQuality,
@@ -1457,20 +1814,45 @@ class PeerSession extends ChangeNotifier {
       );
       _relayWidth = adapted.$1;
       _relayQuality = adapted.$2;
-      _relaySeq++;
+      if (generation != _relayCaptureGeneration || !_relayAuthenticated) {
+        return;
+      }
+      if (signalingState != SignalingConnectionState.connected) {
+        _logCaptureFailure('信令未连接，帧发不出去 state=$signalingState');
+        return;
+      }
+      _relayTxSeq++;
       signaling.send(
         _remoteId,
         encodeRelayFrame(RelayFrame(
-          seq: _relaySeq,
+          seq: _relayTxSeq,
           width: image.width,
           height: image.height,
           jpeg: jpeg,
         )),
       );
+      _relayTxFrames++;
+      _relayTxBytes += jpeg.length;
+      if (_relayTxFrames == 1) {
+        DiaryLog.instance.add('中继首帧发出 seq=$_relayTxSeq '
+            '${image.width}x${image.height} ${jpeg.length}字节 '
+            '质=$usedQuality 耗时=${sw.elapsedMilliseconds}ms');
+      } else if (_relayTxFrames % 10 == 0) {
+        DiaryLog.instance.add('中继出站帧=$_relayTxFrames '
+            '字节=$_relayTxBytes seq=$_relayTxSeq '
+            '单帧=${jpeg.length}字节 耗时=${sw.elapsedMilliseconds}ms');
+      }
+    } on TimeoutException catch (e) {
+      _logCaptureFailure('抓帧超时 $e');
     } catch (e) {
-      DiaryLog.instance.add('中继帧捕获失败 $e');
+      _logCaptureFailure('$e');
     } finally {
-      _relayCaptureBusy = false;
+      // 只有本代抓帧能清自己的闩锁；已被超时作废的旧抓帧
+      // 不许清掉新抓帧的闩锁。
+      if (generation == _relayCaptureGeneration) {
+        _relayCaptureBusy = false;
+        _relayCaptureBusySince = null;
+      }
     }
   }
 
