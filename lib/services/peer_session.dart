@@ -257,6 +257,11 @@ class PeerSession extends ChangeNotifier {
   DateTime? _lastDirectFrameAt;
   DateTime? _lastStatsLogAt;
 
+  // ICE 候选日志节流计数：每候选一条曾把 diary 500 环刷爆，
+  // relay 关键行被挤出环外无从查起。只记首个与 srflx/relay。
+  int _localIceLogged = 0;
+  int _remoteIceLogged = 0;
+
   bool _relayCaptureBusy = false;
   DateTime? _relayCaptureBusySince;
 
@@ -399,7 +404,9 @@ class PeerSession extends ChangeNotifier {
     pc.onIceCandidate = (candidate) {
       final c = candidate.candidate ?? '';
       final type = RegExp(r'typ (\w+)').firstMatch(c)?.group(1) ?? '?';
-      DiaryLog.instance.add('本地ICE候选 typ=$type');
+      if (_localIceLogged++ == 0 || type != 'host') {
+        DiaryLog.instance.add('本地ICE候选 typ=$type');
+      }
       signaling.send(_remoteId, {
         'kind': 'ice',
         'v': 1,
@@ -704,6 +711,13 @@ class PeerSession extends ChangeNotifier {
     final offer = await _pc!.createOffer();
     await _pc!.setLocalDescription(offer);
     signaling.send(_remoteId, {'kind': 'offer', 'v': 1, 'sdp': offer.toMap()});
+    // 连接即并行启动中继保底，不等直连失败/无画面判定：
+    // 2026-12-11 真机 0.2.6 台式机日志实锤——直连 framesDecoded
+    // 在涨（看门狗判“直连活着”直接 return），relay_hello 一次
+    // 都没发，但用户屏幕上就是没画面（解码≠显示）。中继帧先
+    // 顶上显示，直连持续出帧过试用期且 renderer 真有尺寸后
+    // 才停中继切换。
+    _startRelayFallback(reason: '连接即并行中继保底');
     // 无画面看门狗：以“有没有画面”为准，不以鉴权为准。
     // 旧版条件是 !_authenticated，0.2.4 真机鉴权过了、ICE 也通了，
     // 却一帧没出，于是永远不切中继、手机黑屏。看门狗周期检查
@@ -866,8 +880,10 @@ class PeerSession extends ChangeNotifier {
               relayFrame = frame.jpeg;
               relayFrameWidth = frame.width;
               relayFrameHeight = frame.height;
-              // 直连已真出帧时迟到的中继帧不许把 UI 切回中继。
-              if (!_directPictureLive) relayMode = true;
+              // 直连已证明上屏时迟到的中继帧不许把 UI 切回中继；
+              // 仅解码在涨不算（0.2.6 真机：解码涨、屏幕黑、
+              // 中继帧还被这道门挡在 UI 外）。
+              if (!directProvenOnScreen) relayMode = true;
               _relayRxFrames++;
               _relayRxBytes += frame.jpeg.length;
               _lastRelayFrameAt = DateTime.now();
@@ -939,7 +955,9 @@ class PeerSession extends ChangeNotifier {
           final candStr = '${c['candidate'] ?? ''}';
           final rtype =
               RegExp(r'typ (\w+)').firstMatch(candStr)?.group(1) ?? '?';
-          DiaryLog.instance.add('远端ICE候选 typ=$rtype');
+          if (_remoteIceLogged++ == 0 || rtype != 'host') {
+            DiaryLog.instance.add('远端ICE候选 typ=$rtype');
+          }
           final candidate = RTCIceCandidate(
             c['candidate'] as String?,
             c['sdpMid'] as String?,
@@ -1575,6 +1593,14 @@ class PeerSession extends ChangeNotifier {
   bool get directPictureLive => _directPictureLive;
   bool get relayPictureLive => _relayPictureLive;
 
+  /// 直连是否已证明持续出帧且真上屏（renderer 有尺寸）。
+  /// UI 显示中继帧的门控：未证明前中继帧盖上层显示，
+  /// 解码在涨但没上屏时用户至少看得见中继画面。
+  bool get directProvenOnScreen =>
+      _directProbationPassed && remoteRenderer.videoWidth > 0;
+  bool get showRelayFrame =>
+      relayFrame != null && (relayMode || !directProvenOnScreen);
+
   bool get _relayPictureLive {
     final last = _lastRelayFrameAt;
     return last != null && DateTime.now().difference(last).inSeconds < 6;
@@ -1611,9 +1637,19 @@ class PeerSession extends ChangeNotifier {
     if (_disposed || _isHost || !_viewerSessionActive) return;
     if (state == SessionState.idle || state == SessionState.failed) return;
     if (_directPictureLive) {
+      // 直连解码在涨≠用户看得见：renderer 没尺寸时画面根本没
+      // 上屏，中继必须继续跑并显示（0.2.6 真机断点：看门狗在
+      // 这里直接 return，relay_hello 从未发出）。
+      if (!_relayRequested && !_relayAuthFailed) {
+        _startRelayFallback(reason: '直连解码中但未确认上屏，并行中继');
+        return;
+      }
       // 试用期没过：中继继续跑、UI 继续显示中继帧，直连后台证明
       // 自己持续出帧。单帧证据停中继正是 0.2.5 闪一下没了的根因。
-      if ((relayMode || _relayRequested) && _directProbationPassed) {
+      // 停中继还须 renderer 真有尺寸（已上屏），双证据才切换。
+      if ((relayMode || _relayRequested) &&
+          _directProbationPassed &&
+          remoteRenderer.videoWidth > 0) {
         relayMode = false;
         _relayRequested = false;
         _relayStoppedForDirect = true;

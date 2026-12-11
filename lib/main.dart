@@ -38,7 +38,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.6';
+const kAppVersion = '0.2.7';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -3304,7 +3304,7 @@ class _RemotePageState extends State<RemotePage> {
                         objectFit:
                             RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
                       ),
-                      if (session.relayMode && frame != null)
+                      if (session.showRelayFrame && frame != null)
                         Image.memory(
                           frame,
                           fit: BoxFit.contain,
@@ -3418,10 +3418,10 @@ class _RemotePageState extends State<RemotePage> {
         AnimatedBuilder(
           animation: session,
           builder: (_, __) {
-            final hasPicture = session.directPictureLive ||
-                (session.relayMode &&
-                    session.relayFrame != null &&
-                    session.relayPictureLive);
+            // 直连解码在涨≠上屏：须 renderer 有尺寸才算有画面，
+            // 否则黑罩+中继帧显示逻辑互相打架，用户只见黑屏。
+            final hasPicture = session.directProvenOnScreen ||
+                (session.relayFrame != null && session.relayPictureLive);
             if (session.state == SessionState.connected && hasPicture) {
               return const SizedBox.shrink();
             }
