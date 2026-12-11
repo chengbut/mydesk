@@ -37,7 +37,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.3';
+const kAppVersion = '0.2.4';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -1849,390 +1849,24 @@ class _RemotePageState extends State<RemotePage> {
 
   @override
   Widget build(BuildContext context) {
+    // 流式布局（0.2.4）：顶栏/画面/底栏各占其位，不再 Stack 全屏叠加，
+    // 控件不会顶到状态栏/灵动岛、不会被截断，横竖屏都完整可触。
     return Scaffold(
       backgroundColor: Colors.black,
-      body: Stack(
-        children: [
-          Positioned.fill(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                // Contain 黑边修正：视频实际只占控件中央一块矩形，
-                // 坐标按这块矩形归一化，否则宽高比不一致时点击偏移。
-                Offset normalize(Offset pos) {
-                  final vw = session.remoteRenderer.videoWidth.toDouble();
-                  final vh = session.remoteRenderer.videoHeight.toDouble();
-                  if (vw <= 0 || vh <= 0) {
-                    return Offset(
-                      pos.dx / constraints.maxWidth,
-                      pos.dy / constraints.maxHeight,
-                    );
-                  }
-                  final scale = [
-                    constraints.maxWidth / vw,
-                    constraints.maxHeight / vh,
-                  ].reduce((a, b) => a < b ? a : b);
-                  final w = vw * scale;
-                  final h = vh * scale;
-                  final ox = (constraints.maxWidth - w) / 2;
-                  final oy = (constraints.maxHeight - h) / 2;
-                  return Offset(
-                    ((pos.dx - ox) / w).clamp(0, 1),
-                    ((pos.dy - oy) / h).clamp(0, 1),
-                  );
-                }
-
-                void sendPointer(
-                  String type,
-                  Offset pos, {
-                  String button = 'left',
-                }) {
-                  _lastPointerPos = pos;
-                  final n = normalize(pos);
-                  session.sendInput({
-                    'kind': 'mouse',
-                    'type': type,
-                    'x': n.dx,
-                    'y': n.dy,
-                    'button': button,
-                  });
-                }
-
-                void sendTouchpad(String type, DragUpdateDetails? update) {
-                  if (update != null) {
-                    _virtualCursor = Offset(
-                      (_virtualCursor.dx +
-                              update.delta.dx / constraints.maxWidth)
-                          .clamp(0, 1),
-                      (_virtualCursor.dy +
-                              update.delta.dy / constraints.maxHeight)
-                          .clamp(0, 1),
-                    );
-                  }
-                  session.sendInput({
-                    'kind': 'mouse',
-                    'type': type,
-                    'x': _virtualCursor.dx,
-                    'y': _virtualCursor.dy,
-                    'button': 'left',
-                  });
-                }
-
-                final videoView = RTCVideoView(
-                  session.remoteRenderer,
-                  objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-                );
-                if (_zoomMode) {
-                  return InteractiveViewer(
-                    minScale: 1,
-                    maxScale: 4,
-                    child: SizedBox(
-                      width: constraints.maxWidth,
-                      height: constraints.maxHeight,
-                      child: videoView,
-                    ),
-                  );
-                }
-                return Focus(
-                  focusNode: _videoFocus,
-                  autofocus: _keyboardCapture,
-                  onKeyEvent: _onKeyEvent,
-                  child: Listener(
-                    onPointerDown: (_) => _activePointers++,
-                    onPointerUp: (_) => _activePointers--,
-                    onPointerCancel: (_) => _activePointers--,
-                    onPointerMove: (event) {
-                      // 双指滑动 = 滚轮。
-                      if (_activePointers < 2) return;
-                      _twoFingerAccum += event.delta.dy;
-                      if (_twoFingerAccum.abs() > 48) {
-                        session.sendInput({
-                          'kind': 'mouse',
-                          'type': 'wheel',
-                          'x': 0.5,
-                          'y': 0.5,
-                          'deltaY': -_twoFingerAccum / 48,
-                          'deltaX': 0,
-                        });
-                        _twoFingerAccum = 0;
-                      }
-                    },
-                    child: Listener(
-                      onPointerSignal: (event) {
-                        if (event is! PointerScrollEvent) return;
-                        // Flutter scrollDelta 正 dy 为向下滚；协议 deltaY
-                        // 正为向上滚（格数），故取负并按约 100 逻辑像素一格换算。
-                        session.sendInput({
-                          'kind': 'mouse',
-                          'type': 'wheel',
-                          'x': event.localPosition.dx / constraints.maxWidth,
-                          'y': event.localPosition.dy / constraints.maxHeight,
-                          'deltaY': -event.scrollDelta.dy / 100,
-                          'deltaX': event.scrollDelta.dx / 100,
-                        });
-                      },
-                      child: GestureDetector(
-                        // tap 用 click 一次发完；拖动才 down/move/up，
-                        // 避免 tap 与 pan 抢手势时误发 up 或左键不释放。
-                        onTapUp: (d) => _touchpadMode
-                            ? sendTouchpad('click', null)
-                            : sendPointer('click', d.localPosition),
-                        onPanStart: (d) => _touchpadMode
-                            ? sendTouchpad('down', null)
-                            : sendPointer('down', d.localPosition),
-                        onPanUpdate: (d) => _touchpadMode
-                            ? sendTouchpad('move', d)
-                            : sendPointer('move', d.localPosition),
-                        onPanEnd: (_) => _touchpadMode
-                            ? sendTouchpad('up', null)
-                            : sendPointer('up', _lastPointerPos),
-                        onPanCancel: () => _touchpadMode
-                            ? sendTouchpad('up', null)
-                            : sendPointer('up', _lastPointerPos),
-                        // 桌面右键 / 中键。
-                        onSecondaryTapDown: (d) => sendPointer(
-                          'down',
-                          d.localPosition,
-                          button: 'right',
-                        ),
-                        onSecondaryTapUp: (d) => sendPointer(
-                          'up',
-                          d.localPosition,
-                          button: 'right',
-                        ),
-                        onTertiaryTapDown: (d) => sendPointer(
-                          'down',
-                          d.localPosition,
-                          button: 'middle',
-                        ),
-                        onTertiaryTapUp: (d) => sendPointer(
-                          'up',
-                          d.localPosition,
-                          button: 'middle',
-                        ),
-                        // 触屏长按 = 右键单击（tap 此时未发出左键，无需释放）。
-                        onLongPressStart: (d) => sendPointer(
-                          'click',
-                          d.localPosition,
-                          button: 'right',
-                        ),
-                        child: videoView,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-          AnimatedBuilder(
-            animation: session,
-            builder: (_, __) {
-              final noVideo = session.remoteRenderer.videoWidth == 0;
-              if (session.state == SessionState.connected && !noVideo) {
-                return const SizedBox.shrink();
-              }
-              return Positioned.fill(
-                child: ColoredBox(
-                  color: Colors.black54,
-                  child: SafeArea(
-                    child: Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (session.state != SessionState.failed)
-                              const CircularProgressIndicator(),
-                            const SizedBox(height: 16),
-                            Text(
-                              session.state == SessionState.failed
-                                  ? session.statusText
-                                  : '正在连接… ${session.statusText}',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                              ),
-                            ),
-                            const SizedBox(height: 16),
-                            _GlassButton(
-                              label: '断开返回',
-                              icon: Icons.call_end_rounded,
-                              onPressed: () async {
-                                await session.hangUp();
-                                if (context.mounted) Navigator.pop(context);
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              );
-            },
-          ),
-          SafeArea(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-              child: _GlassCard(
-                radius: 24,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-                child: Row(
-                  children: [
-                    AnimatedBuilder(
-                      animation: session,
-                      builder: (_, __) {
-                        final dotColor = switch (session.signalingState) {
-                          SignalingConnectionState.connected => _teal,
-                          SignalingConnectionState.reconnecting => Colors.amber,
-                          SignalingConnectionState.disconnected =>
-                            Colors.redAccent,
-                        };
-                        return Container(
-                          width: 9,
-                          height: 9,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: dotColor,
-                            boxShadow: [
-                              BoxShadow(
-                                color: dotColor,
-                                blurRadius: 10,
-                                spreadRadius: 1,
-                              ),
-                            ],
-                          ),
-                        );
-                      },
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: AnimatedBuilder(
-                        animation: session,
-                        builder: (_, __) => Text(
-                          '${session.statusText} · '
-                          '${session.signalingStatusText}'
-                          '${session.statsText.isEmpty ? '' : ' · ${session.statsText}'}'
-                          '${session.noticeText.isEmpty ? '' : ' · ${session.noticeText}'}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    _GlassButton(
-                      label: '文件',
-                      icon: Icons.attach_file_rounded,
-                      onPressed: _sendFile,
-                    ),
-                    const SizedBox(width: 12),
-                    _GlassButton(
-                      label: '聊天',
-                      icon: Icons.chat_bubble_outline_rounded,
-                      onPressed: () => setState(() => _showChat = !_showChat),
-                    ),
-                    const SizedBox(width: 12),
-                    _GlassButton(
-                      label: '键盘',
-                      icon: Icons.keyboard_rounded,
-                      onPressed: () =>
-                          setState(() => _showKeyboard = !_showKeyboard),
-                    ),
-                    const SizedBox(width: 12),
-                    _GlassButton(
-                      label: '断开',
-                      icon: Icons.call_end_rounded,
-                      onPressed: () async {
-                        await session.hangUp();
-                        if (context.mounted) Navigator.pop(context);
-                      },
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          if (!_showKeyboard && !_barsHidden)
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: 16,
-              child: SafeArea(
-                child: Center(
-                  child: _GlassCard(
-                    radius: 999,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
-                    ),
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      alignment: WrapAlignment.center,
-                      children: [
-                        _GlassButton(
-                          label: '左键',
-                          icon: Icons.mouse_rounded,
-                          onPressed: () => _sendMouseButton('left'),
-                        ),
-                        _GlassButton(
-                          label: '右键',
-                          icon: Icons.mouse_outlined,
-                          onPressed: () => _sendMouseButton('right'),
-                        ),
-                        _GlassButton(
-                          label: '滚轮上',
-                          icon: Icons.keyboard_arrow_up_rounded,
-                          onPressed: () => _sendWheel(3),
-                        ),
-                        _GlassButton(
-                          label: '滚轮下',
-                          icon: Icons.keyboard_arrow_down_rounded,
-                          onPressed: () => _sendWheel(-3),
-                        ),
-                        _GlassButton(
-                          label: '键盘',
-                          icon: Icons.keyboard_rounded,
-                          primary: true,
-                          onPressed: () => setState(() => _showKeyboard = true),
-                        ),
-                        _GlassButton(
-                          label: _zoomMode ? '退出缩放' : '缩放',
-                          icon: Icons.zoom_in_rounded,
-                          onPressed: () =>
-                              setState(() => _zoomMode = !_zoomMode),
-                        ),
-                        _GlassButton(
-                          label: _touchpadMode ? '触控板开' : '触控板',
-                          icon: Icons.touch_app_rounded,
-                          onPressed: () => setState(
-                            () => _touchpadMode = !_touchpadMode,
-                          ),
-                        ),
-                        _GlassButton(
-                          label: '隐藏底栏',
-                          icon: Icons.fullscreen_rounded,
-                          onPressed: () => setState(() => _barsHidden = true),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          if (_barsHidden)
-            Positioned(
-              top: 10,
-              right: 10,
-              child: SafeArea(
+      body: SafeArea(
+        child: Column(
+          children: [
+            _buildTopBar(context),
+            Expanded(child: _buildVideoArea(context)),
+            if (_showKeyboard)
+              _buildKeyboardPanel(context)
+            else if (!_barsHidden)
+              _buildBottomBar(context)
+            else
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
                 child: Opacity(
-                  opacity: 0.55,
+                  opacity: 0.7,
                   child: _GlassButton(
                     label: '显示底栏',
                     icon: Icons.fullscreen_exit_rounded,
@@ -2240,23 +1874,524 @@ class _RemotePageState extends State<RemotePage> {
                   ),
                 ),
               ),
-            ),
-          if (_showKeyboard)
-            Positioned(
-              left: 16,
-              right: 16,
-              bottom: 16,
-              child: SafeArea(
-                top: true,
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxHeight: MediaQuery.sizeOf(context).height * 0.55,
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTopBar(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      child: _GlassCard(
+        radius: 20,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                AnimatedBuilder(
+                  animation: session,
+                  builder: (_, __) {
+                    final dotColor = switch (session.signalingState) {
+                      SignalingConnectionState.connected => _teal,
+                      SignalingConnectionState.reconnecting => Colors.amber,
+                      SignalingConnectionState.disconnected =>
+                        Colors.redAccent,
+                    };
+                    return Container(
+                      width: 9,
+                      height: 9,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: dotColor,
+                        boxShadow: [
+                          BoxShadow(
+                            color: dotColor,
+                            blurRadius: 10,
+                            spreadRadius: 1,
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: AnimatedBuilder(
+                    animation: session,
+                    builder: (_, __) => Text(
+                      '${session.statusText} · ${session.transportModeText}'
+                      '${session.statsText.isEmpty ? '' : ' · ${session.statsText}'}'
+                      '${session.noticeText.isEmpty ? '' : ' · ${session.noticeText}'}',
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
-                  child: _GlassCard(
-                    radius: 24,
-                    padding: const EdgeInsets.all(14),
-                    child: SingleChildScrollView(
-                      child: Column(
+                ),
+                const SizedBox(width: 10),
+                _GlassButton(
+                  label: '断开',
+                  icon: Icons.call_end_rounded,
+                  onPressed: () async {
+                    await session.hangUp();
+                    if (context.mounted) Navigator.pop(context);
+                  },
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                _GlassButton(
+                  label: '文件',
+                  icon: Icons.attach_file_rounded,
+                  onPressed: _sendFile,
+                ),
+                _GlassButton(
+                  label: '聊天',
+                  icon: Icons.chat_bubble_outline_rounded,
+                  onPressed: () => setState(() => _showChat = !_showChat),
+                ),
+                _GlassButton(
+                  label: '键盘',
+                  icon: Icons.keyboard_rounded,
+                  onPressed: () =>
+                      setState(() => _showKeyboard = !_showKeyboard),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildVideoArea(BuildContext context) {
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              // Contain 黑边修正：画面只占中央一块矩形，坐标按这块
+              // 矩形归一化；中继帧用帧尺寸，直连用视频尺寸。
+              Offset normalize(Offset pos) {
+                var vw = session.remoteRenderer.videoWidth.toDouble();
+                var vh = session.remoteRenderer.videoHeight.toDouble();
+                if (session.relayMode && session.relayFrameWidth > 0) {
+                  vw = session.relayFrameWidth.toDouble();
+                  vh = session.relayFrameHeight.toDouble();
+                }
+                if (vw <= 0 || vh <= 0) {
+                  return Offset(
+                    pos.dx / constraints.maxWidth,
+                    pos.dy / constraints.maxHeight,
+                  );
+                }
+                final scale = [
+                  constraints.maxWidth / vw,
+                  constraints.maxHeight / vh,
+                ].reduce((a, b) => a < b ? a : b);
+                final w = vw * scale;
+                final h = vh * scale;
+                final ox = (constraints.maxWidth - w) / 2;
+                final oy = (constraints.maxHeight - h) / 2;
+                return Offset(
+                  ((pos.dx - ox) / w).clamp(0, 1),
+                  ((pos.dy - oy) / h).clamp(0, 1),
+                );
+              }
+
+              void sendPointer(
+                String type,
+                Offset pos, {
+                String button = 'left',
+              }) {
+                _lastPointerPos = pos;
+                final n = normalize(pos);
+                session.sendInput({
+                  'kind': 'mouse',
+                  'type': type,
+                  'x': n.dx,
+                  'y': n.dy,
+                  'button': button,
+                });
+              }
+
+              void sendTouchpad(String type, DragUpdateDetails? update) {
+                if (update != null) {
+                  _virtualCursor = Offset(
+                    (_virtualCursor.dx +
+                            update.delta.dx / constraints.maxWidth)
+                        .clamp(0, 1),
+                    (_virtualCursor.dy +
+                            update.delta.dy / constraints.maxHeight)
+                        .clamp(0, 1),
+                  );
+                }
+                session.sendInput({
+                  'kind': 'mouse',
+                  'type': type,
+                  'x': _virtualCursor.dx,
+                  'y': _virtualCursor.dy,
+                  'button': 'left',
+                });
+              }
+
+              final videoView = AnimatedBuilder(
+                animation: session,
+                builder: (_, __) {
+                  final frame = session.relayFrame;
+                  if (session.relayMode && frame != null) {
+                    return Image.memory(
+                      frame,
+                      fit: BoxFit.contain,
+                      gaplessPlayback: true,
+                      width: constraints.maxWidth,
+                      height: constraints.maxHeight,
+                    );
+                  }
+                  return RTCVideoView(
+                    session.remoteRenderer,
+                    objectFit:
+                        RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
+                  );
+                },
+              );
+              if (_zoomMode) {
+                return InteractiveViewer(
+                  minScale: 1,
+                  maxScale: 4,
+                  child: SizedBox(
+                    width: constraints.maxWidth,
+                    height: constraints.maxHeight,
+                    child: videoView,
+                  ),
+                );
+              }
+              return Focus(
+                focusNode: _videoFocus,
+                autofocus: _keyboardCapture,
+                onKeyEvent: _onKeyEvent,
+                child: Listener(
+                  onPointerDown: (_) => _activePointers++,
+                  onPointerUp: (_) => _activePointers--,
+                  onPointerCancel: (_) => _activePointers--,
+                  onPointerMove: (event) {
+                    if (_activePointers < 2) return;
+                    _twoFingerAccum += event.delta.dy;
+                    if (_twoFingerAccum.abs() > 48) {
+                      session.sendInput({
+                        'kind': 'mouse',
+                        'type': 'wheel',
+                        'x': 0.5,
+                        'y': 0.5,
+                        'deltaY': -_twoFingerAccum / 48,
+                        'deltaX': 0,
+                      });
+                      _twoFingerAccum = 0;
+                    }
+                  },
+                  child: Listener(
+                    onPointerSignal: (event) {
+                      if (event is! PointerScrollEvent) return;
+                      session.sendInput({
+                        'kind': 'mouse',
+                        'type': 'wheel',
+                        'x': event.localPosition.dx / constraints.maxWidth,
+                        'y': event.localPosition.dy / constraints.maxHeight,
+                        'deltaY': -event.scrollDelta.dy / 100,
+                        'deltaX': event.scrollDelta.dx / 100,
+                      });
+                    },
+                    child: GestureDetector(
+                      onTapUp: (d) => _touchpadMode
+                          ? sendTouchpad('click', null)
+                          : sendPointer('click', d.localPosition),
+                      onPanStart: (d) => _touchpadMode
+                          ? sendTouchpad('down', null)
+                          : sendPointer('down', d.localPosition),
+                      onPanUpdate: (d) => _touchpadMode
+                          ? sendTouchpad('move', d)
+                          : sendPointer('move', d.localPosition),
+                      onPanEnd: (_) => _touchpadMode
+                          ? sendTouchpad('up', null)
+                          : sendPointer('up', _lastPointerPos),
+                      onPanCancel: () => _touchpadMode
+                          ? sendTouchpad('up', null)
+                          : sendPointer('up', _lastPointerPos),
+                      onSecondaryTapDown: (d) => sendPointer(
+                        'down',
+                        d.localPosition,
+                        button: 'right',
+                      ),
+                      onSecondaryTapUp: (d) => sendPointer(
+                        'up',
+                        d.localPosition,
+                        button: 'right',
+                      ),
+                      onTertiaryTapDown: (d) => sendPointer(
+                        'down',
+                        d.localPosition,
+                        button: 'middle',
+                      ),
+                      onTertiaryTapUp: (d) => sendPointer(
+                        'up',
+                        d.localPosition,
+                        button: 'middle',
+                      ),
+                      onLongPressStart: (d) => sendPointer(
+                        'click',
+                        d.localPosition,
+                        button: 'right',
+                      ),
+                      child: SizedBox(
+                        width: constraints.maxWidth,
+                        height: constraints.maxHeight,
+                        child: videoView,
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+        AnimatedBuilder(
+          animation: session,
+          builder: (_, __) {
+            final hasPicture = session.remoteRenderer.videoWidth != 0 ||
+                (session.relayMode && session.relayFrame != null);
+            if (session.state == SessionState.connected && hasPicture) {
+              return const SizedBox.shrink();
+            }
+            return Positioned.fill(
+              child: ColoredBox(
+                color: Colors.black54,
+                child: Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (session.state != SessionState.failed)
+                          const CircularProgressIndicator(),
+                        const SizedBox(height: 16),
+                        Text(
+                          session.state == SessionState.failed
+                              ? session.statusText
+                              : '正在连接… ${session.statusText}',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                        _GlassButton(
+                          label: '断开返回',
+                          icon: Icons.call_end_rounded,
+                          onPressed: () async {
+                            await session.hangUp();
+                            if (context.mounted) Navigator.pop(context);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+        if (_showChat)
+          Positioned(
+            right: 12,
+            top: 12,
+            bottom: 12,
+            width: (MediaQuery.sizeOf(context).width * 0.82).clamp(240, 340),
+            child: _GlassCard(
+              radius: 20,
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '会话聊天',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      _GlassButton(
+                        label: '关闭',
+                        icon: Icons.close_rounded,
+                        onPressed: () => setState(() => _showChat = false),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: AnimatedBuilder(
+                      animation: session,
+                      builder: (_, __) => ListView(
+                        children: [
+                          for (final entry in session.chatLog)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 3),
+                              child: Text(
+                                '${entry.fromRemote ? '对方' : '我'}：${entry.text}',
+                                style: TextStyle(
+                                  color:
+                                      entry.fromRemote ? Colors.white : _teal,
+                                ),
+                              ),
+                            ),
+                          if (session.chatLog.isEmpty)
+                            Text(
+                              '暂无消息',
+                              style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.5),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _GlassField(
+                          controller: _chatController,
+                          label: '消息',
+                          icon: Icons.chat_bubble_outline_rounded,
+                          onSubmitted: (_) => _sendChat(),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _GlassButton(
+                        label: '发送',
+                        icon: Icons.send_rounded,
+                        primary: true,
+                        onPressed: _sendChat,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildBottomBar(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+      child: _GlassCard(
+        radius: 24,
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          alignment: WrapAlignment.center,
+          children: [
+            _GlassButton(
+              label: '左键',
+              icon: Icons.mouse_rounded,
+              onPressed: () => _sendMouseButton('left'),
+            ),
+            _GlassButton(
+              label: '右键',
+              icon: Icons.mouse_outlined,
+              onPressed: () => _sendMouseButton('right'),
+            ),
+            _GlassButton(
+              label: '滚轮上',
+              icon: Icons.keyboard_arrow_up_rounded,
+              onPressed: () => _sendWheel(3),
+            ),
+            _GlassButton(
+              label: '滚轮下',
+              icon: Icons.keyboard_arrow_down_rounded,
+              onPressed: () => _sendWheel(-3),
+            ),
+            _GlassButton(
+              label: '键盘',
+              icon: Icons.keyboard_rounded,
+              primary: true,
+              onPressed: () => setState(() => _showKeyboard = true),
+            ),
+            _GlassButton(
+              label: _zoomMode ? '退出缩放' : '缩放',
+              icon: Icons.zoom_in_rounded,
+              onPressed: () => setState(() => _zoomMode = !_zoomMode),
+            ),
+            _GlassButton(
+              label: _touchpadMode ? '触控板开' : '触控板',
+              icon: Icons.touch_app_rounded,
+              onPressed: () =>
+                  setState(() => _touchpadMode = !_touchpadMode),
+            ),
+            _GlassButton(
+              label: '隐藏底栏',
+              icon: Icons.fullscreen_rounded,
+              onPressed: () => setState(() => _barsHidden = true),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildKeyboardPanel(BuildContext context) {
+    final maxPanelHeight = MediaQuery.sizeOf(context).height * 0.42;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: maxPanelHeight),
+        child: _GlassCard(
+          radius: 20,
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '键盘',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  _GlassButton(
+                    label: '关闭',
+                    icon: Icons.close_rounded,
+                    onPressed: () => setState(() => _showKeyboard = false),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -2377,89 +2512,13 @@ class _RemotePageState extends State<RemotePage> {
                           fontSize: 12,
                         ),
                       ),
-                      ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          if (_showChat)
-            Positioned(
-              right: 16,
-              top: 90,
-              bottom: 90,
-              width: 300,
-              child: SafeArea(
-                child: _GlassCard(
-                  radius: 24,
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      const Text(
-                        '会话聊天',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Expanded(
-                        child: AnimatedBuilder(
-                          animation: session,
-                          builder: (_, __) => ListView(
-                            children: [
-                              for (final entry in session.chatLog)
-                                Padding(
-                                  padding:
-                                      const EdgeInsets.symmetric(vertical: 3),
-                                  child: Text(
-                                    '${entry.fromRemote ? '对方' : '我'}：${entry.text}',
-                                    style: TextStyle(
-                                      color: entry.fromRemote
-                                          ? Colors.white
-                                          : _teal,
-                                    ),
-                                  ),
-                                ),
-                              if (session.chatLog.isEmpty)
-                                Text(
-                                  '暂无消息',
-                                  style: TextStyle(
-                                    color: Colors.white.withValues(alpha: 0.5),
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: _GlassField(
-                              controller: _chatController,
-                              label: '消息',
-                              icon: Icons.chat_bubble_outline_rounded,
-                              onSubmitted: (_) => _sendChat(),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          _GlassButton(
-                            label: '发送',
-                            icon: Icons.send_rounded,
-                            primary: true,
-                            onPressed: _sendChat,
-                          ),
-                        ],
-                      ),
                     ],
                   ),
                 ),
               ),
-            ),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }

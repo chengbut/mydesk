@@ -47,7 +47,12 @@ import time
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else int(os.environ.get("PORT", "8080"))
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PROTOCOL_VERSION = 1
-MAX_MESSAGE_BYTES = int(os.environ.get("MYDESK_MAX_MESSAGE_BYTES", "65536"))
+MAX_MESSAGE_BYTES = int(os.environ.get("MYDESK_MAX_MESSAGE_BYTES", "786432"))
+# Non-relay messages keep the old 64 KiB cap; relay frames get their own
+# bucket below so frame streaming cannot starve/abuse signaling.
+MAX_SIGNAL_BYTES = 65536
+RELAY_RATE_LIMIT = int(os.environ.get("MYDESK_RELAY_RATE_LIMIT", "240"))
+RELAY_MAX_JPEG_CHARS = 700000
 RATE_LIMIT = int(os.environ.get("MYDESK_RATE_LIMIT", "100"))
 RATE_WINDOW_S = int(os.environ.get("MYDESK_RATE_WINDOW_MS", "10000")) / 1000.0
 NONCE_TTL_S = 30
@@ -125,6 +130,7 @@ class Client:
         self.nonce = None
         self.nonce_expires = 0.0
         self.msg_times = []
+        self.relay_msg_times = []
 
     def send_text(self, text):
         payload = text.encode("utf-8")
@@ -314,21 +320,41 @@ def handle_register(client, msg):
 
 def handle_message(client, text):
     """Returns False when the connection must be closed."""
-    # Per-connection rate limit (sliding window).
-    now = time.time()
-    client.msg_times = [t for t in client.msg_times if now - t < RATE_WINDOW_S]
-    client.msg_times.append(now)
-    if len(client.msg_times) > RATE_LIMIT:
-        with state_lock:
-            stats["rate_limited"] += 1
-        client.send_json({"type": "error", "code": "rate_limited"})
-        return False
     try:
         msg = json.loads(text)
     except Exception:
         return True
     if not isinstance(msg, dict):
         return True
+    # Relay frames (wss fallback picture) get a separate, larger bucket:
+    # up to RELAY_RATE_LIMIT frames/window, each capped; everything else
+    # keeps the original 64 KiB + RATE_LIMIT anti-abuse limits.
+    data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
+    is_relay_frame = msg.get("type") == "signal" and data.get("kind") == "relay_frame"
+    now = time.time()
+    if is_relay_frame:
+        jpeg = data.get("jpeg")
+        if not isinstance(jpeg, str) or len(jpeg) > RELAY_MAX_JPEG_CHARS:
+            client.send_json({"type": "error", "code": "message_too_large"})
+            return True
+        client.relay_msg_times = [t for t in client.relay_msg_times if now - t < RATE_WINDOW_S]
+        client.relay_msg_times.append(now)
+        if len(client.relay_msg_times) > RELAY_RATE_LIMIT:
+            with state_lock:
+                stats["rate_limited"] += 1
+            client.send_json({"type": "error", "code": "rate_limited"})
+            return False
+    else:
+        if len(text.encode("utf-8")) > MAX_SIGNAL_BYTES:
+            client.send_json({"type": "error", "code": "message_too_large"})
+            return True
+        client.msg_times = [t for t in client.msg_times if now - t < RATE_WINDOW_S]
+        client.msg_times.append(now)
+        if len(client.msg_times) > RATE_LIMIT:
+            with state_lock:
+                stats["rate_limited"] += 1
+            client.send_json({"type": "error", "code": "rate_limited"})
+            return False
     if msg.get("type") == "ping":
         client.send_json({"type": "pong"})
         return True

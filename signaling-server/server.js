@@ -37,7 +37,10 @@ const { WebSocketServer } = require('ws');
 
 const PROTOCOL_VERSION = 1;
 const port = process.env.PORT || 8080;
-const MAX_MESSAGE_BYTES = parseInt(process.env.MYDESK_MAX_MESSAGE_BYTES || '65536', 10);
+const MAX_MESSAGE_BYTES = parseInt(process.env.MYDESK_MAX_MESSAGE_BYTES || '786432', 10);
+const MAX_SIGNAL_BYTES = 65536;
+const RELAY_RATE_LIMIT = parseInt(process.env.MYDESK_RELAY_RATE_LIMIT || '240', 10);
+const RELAY_MAX_JPEG_CHARS = 700000;
 const RATE_LIMIT = parseInt(process.env.MYDESK_RATE_LIMIT || '100', 10);
 const RATE_WINDOW_MS = parseInt(process.env.MYDESK_RATE_WINDOW_MS || '10000', 10);
 const NONCE_TTL_MS = 30000;
@@ -126,6 +129,7 @@ wss.on('connection', (ws, req) => {
   let nonce = null;
   let nonceExpiresAt = 0;
   let msgTimes = [];
+  let relayMsgTimes = [];
 
   const sendJson = (obj) => {
     try {
@@ -149,18 +153,6 @@ wss.on('connection', (ws, req) => {
   sendNonce();
 
   ws.on('message', (raw) => {
-    // 限速：滑动窗口计数，超限断开。
-    const now = Date.now();
-    msgTimes = msgTimes.filter((t) => now - t < RATE_WINDOW_MS);
-    msgTimes.push(now);
-    if (msgTimes.length > RATE_LIMIT) {
-      stats.rateLimited += 1;
-      sendJson({ type: 'error', code: 'rate_limited' });
-      try {
-        ws.close(1008, 'rate_limited');
-      } catch {}
-      return;
-    }
     if (raw.length > MAX_MESSAGE_BYTES) {
       sendJson({ type: 'error', code: 'message_too_large' });
       try {
@@ -175,6 +167,42 @@ wss.on('connection', (ws, req) => {
       return;
     }
     if (!msg || typeof msg !== 'object') return;
+    // 中继帧单独限速桶；其它消息保持原 64KiB + 限速防刷。
+    const now = Date.now();
+    const isRelayFrame =
+      msg.type === 'signal' && msg.data && msg.data.kind === 'relay_frame';
+    if (isRelayFrame) {
+      const jpeg = msg.data.jpeg;
+      if (typeof jpeg !== 'string' || jpeg.length > RELAY_MAX_JPEG_CHARS) {
+        sendJson({ type: 'error', code: 'message_too_large' });
+        return;
+      }
+      relayMsgTimes = relayMsgTimes.filter((t) => now - t < RATE_WINDOW_MS);
+      relayMsgTimes.push(now);
+      if (relayMsgTimes.length > RELAY_RATE_LIMIT) {
+        stats.rateLimited += 1;
+        sendJson({ type: 'error', code: 'rate_limited' });
+        try {
+          ws.close(1008, 'rate_limited');
+        } catch {}
+        return;
+      }
+    } else {
+      if (raw.length > MAX_SIGNAL_BYTES) {
+        sendJson({ type: 'error', code: 'message_too_large' });
+        return;
+      }
+      msgTimes = msgTimes.filter((t) => now - t < RATE_WINDOW_MS);
+      msgTimes.push(now);
+      if (msgTimes.length > RATE_LIMIT) {
+        stats.rateLimited += 1;
+        sendJson({ type: 'error', code: 'rate_limited' });
+        try {
+          ws.close(1008, 'rate_limited');
+        } catch {}
+        return;
+      }
+    }
 
     if (msg.type === 'ping') {
       sendJson({ type: 'pong' });

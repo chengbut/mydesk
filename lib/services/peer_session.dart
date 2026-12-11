@@ -4,6 +4,7 @@ import 'dart:io' show Directory, File, Platform;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:image/image.dart' as img;
 
 import 'package:path_provider/path_provider.dart';
 
@@ -14,6 +15,7 @@ import 'device_identity.dart';
 import 'file_transfer.dart';
 import 'input_injector.dart';
 import 'quality_settings.dart';
+import 'relay_protocol.dart';
 import 'screen_broadcast.dart';
 import 'signaling.dart';
 
@@ -191,6 +193,28 @@ class PeerSession extends ChangeNotifier {
   Timer? _iceGraceTimer;
   Timer? _statsTimer;
   bool _autoReconnectTried = false;
+
+  // wss 中继保底：WebRTC 直连失败/超时自动降级，帧流经信令服务器转发。
+  bool relayMode = false;
+  Uint8List? relayFrame;
+  int relayFrameWidth = 0;
+  int relayFrameHeight = 0;
+  double relayFps = 0;
+  bool _relayAuthenticated = false;
+  bool _relayRequested = false;
+  String _relayChallenge = '';
+  Timer? _relayTimer;
+  Timer? _relayFallbackTimer;
+  bool _relayCaptureBusy = false;
+  int _relaySeq = 0;
+  int _relayWidth = 1280;
+  int _relayQuality = 58;
+  int _relayFramesReceived = 0;
+  DateTime? _relayFpsWindowStart;
+
+  String get transportModeText => relayMode
+      ? '中继模式（低帧率${relayFps > 0 ? ' ${relayFps.toStringAsFixed(1)}fps' : ''}）'
+      : '直连模式';
   int _statsLastBytes = 0;
   DateTime? _statsLastAt;
   int _goodStatsStreak = 0;
@@ -315,7 +339,13 @@ class PeerSession extends ChangeNotifier {
     pc.onTrack = (event) {
       if (event.streams.isNotEmpty) {
         remoteRenderer.srcObject = event.streams.first;
-        _setState(SessionState.connected, '已连接，正在观看');
+        if (relayMode) {
+          // 直连接管：停中继帧流，UI 切回高清直连画面。
+          relayMode = false;
+          signaling.send(_remoteId, {'kind': 'relay_stop', 'v': 1});
+          DiaryLog.instance.add('直连接管，停止中继');
+        }
+        _setState(SessionState.connected, '已连接，正在观看（直连）');
       }
     };
     pc.onIceConnectionState = (s) {
@@ -333,18 +363,14 @@ class PeerSession extends ChangeNotifier {
         DiaryLog.instance.add('WebRTC连接失败');
         _iceGraceTimer?.cancel();
         _stopStats();
-        if (!_isHost &&
-            !_autoReconnectTried &&
-            _remoteId.isNotEmpty &&
-            state != SessionState.idle) {
-          // 主控端自动重连一次（重新走信令+鉴权），省得用户手点。
-          _autoReconnectTried = true;
-          _setState(SessionState.connecting, '连接失败，自动重连一次…');
-          unawaited(connectTo(_remoteId, _remotePassword));
+        if (!_isHost && _remoteId.isNotEmpty && state != SessionState.idle) {
+          // 直连打不通不再空转重连：立刻切 wss 中继保底看画面。
+          DiaryLog.instance.add('直连失败，切中继保底');
+          _startRelayFallback(reason: '直连失败');
           return;
         }
         DiaryLog.instance.autoUpload('WebRTC失败');
-        _setState(SessionState.failed, 'P2P 连接失败，可能需要 TURN 中继');
+        _setState(SessionState.failed, 'P2P 连接失败');
       } else if (s ==
           RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
         // 抖动宽限：先提示、10 秒内自愈就不拆会话；超时尝试 ICE restart。
@@ -542,9 +568,17 @@ class PeerSession extends ChangeNotifier {
     final offer = await _pc!.createOffer();
     await _pc!.setLocalDescription(offer);
     signaling.send(_remoteId, {'kind': 'offer', 'v': 1, 'sdp': offer.toMap()});
+    // 8 秒内直连鉴权没走通就并行启动中继，先看到画面再说；
+    // 直连随后通了会自动接管并停中继。
+    _relayFallbackTimer?.cancel();
+    _relayFallbackTimer = Timer(const Duration(seconds: 8), () {
+      if (!_authenticated && !relayMode && state != SessionState.idle) {
+        _startRelayFallback(reason: '直连超时');
+      }
+    });
     _connectTimer?.cancel();
-    _connectTimer = Timer(const Duration(seconds: 25), () {
-      if (!_authenticated && state != SessionState.connected) {
+    _connectTimer = Timer(const Duration(seconds: 40), () {
+      if (!_authenticated && !relayMode && state != SessionState.connected) {
         DiaryLog.instance.add('连接超时，未收到鉴权/画面');
         DiaryLog.instance.autoUpload('连接超时');
         _setState(SessionState.failed, '连接超时：对方未响应或 P2P 未打通');
@@ -559,7 +593,10 @@ class PeerSession extends ChangeNotifier {
       DiaryLog.instance.add('收到信令 $kind from=$from');
       // 会话进行中只认当前对端的后续信令，防第三个设备注入 answer/ICE
       // 干扰现有连接（新 offer 是新连接请求，单独在 offer 分支处理）。
-      if (_pc != null && from != _remoteId && kind != 'offer') return;
+      if (_pc != null &&
+          from != _remoteId &&
+          kind != 'offer' &&
+          kind != 'relay_hello') return;
       switch (kind) {
         case 'peer_offline':
           _setState(SessionState.failed, '对方不在线（未注册到信令服务器）');
@@ -568,6 +605,10 @@ class PeerSession extends ChangeNotifier {
         case 'bye':
           // 对端主动挂断：拆本地资源回在线待机，不必等连接状态超时。
           if (from == _remoteId) {
+            _stopRelayCapture();
+            relayMode = false;
+            _relayAuthenticated = false;
+            _relayRequested = false;
             await _teardownPeer();
             _setState(SessionState.idle, '对方已断开，在线等待连接');
           }
@@ -607,6 +648,105 @@ class PeerSession extends ChangeNotifier {
           );
           _remoteDescriptionSet = true;
           await _flushIce();
+          break;
+        case 'relay_hello':
+          await _onRelayHello(from);
+          break;
+        case 'relay_challenge':
+          if (!_isHost && from == _remoteId) {
+            final response = DeviceIdentity.respond(
+              _remoteId,
+              _remotePassword,
+              msg['challenge'] as String? ?? '',
+            );
+            signaling.send(_remoteId, {
+              'kind': 'relay_auth',
+              'v': 1,
+              'response': response,
+            });
+            _setState(SessionState.authenticating, '中继模式密码校验中…');
+          }
+          break;
+        case 'relay_auth':
+          await _onRelayAuth(from, msg['response'] as String? ?? '');
+          break;
+        case 'relay_auth_result':
+          if (!_isHost && from == _remoteId) {
+            if (msg['ok'] == true) {
+              relayMode = true;
+              _authenticated = true;
+              _connectTimer?.cancel();
+              _setState(SessionState.connected, '中继模式（低帧率），等待画面…');
+              unawaited(ConnectionHistory.record(
+                remoteId: _remoteId,
+                role: 'viewer',
+                result: '已连接（中继）',
+              ));
+              _notify();
+            } else {
+              relayMode = false;
+              _relayRequested = false;
+              _setState(
+                  SessionState.failed, '${msg['reason'] ?? '中继鉴权失败'}');
+            }
+          }
+          break;
+        case 'relay_frame':
+          if (!_isHost && from == _remoteId) {
+            final frame = parseRelayFrame(msg);
+            if (frame != null && frame.seq >= _relaySeq) {
+              _relaySeq = frame.seq;
+              relayFrame = frame.jpeg;
+              relayFrameWidth = frame.width;
+              relayFrameHeight = frame.height;
+              relayMode = true;
+              _relayFramesReceived++;
+              final now = DateTime.now();
+              _relayFpsWindowStart ??= now;
+              final elapsed =
+                  now.difference(_relayFpsWindowStart!).inMilliseconds;
+              if (elapsed >= 2000) {
+                relayFps = _relayFramesReceived * 1000 / elapsed;
+                _relayFramesReceived = 0;
+                _relayFpsWindowStart = now;
+              }
+              if (state != SessionState.connected) {
+                _setState(SessionState.connected, '中继模式（低帧率），正在观看');
+              } else {
+                _notify();
+              }
+            }
+          }
+          break;
+        case 'relay_input':
+          if (_relayAuthenticated &&
+              _isHost &&
+              allowControl &&
+              sessionAllowControl) {
+            final event = (msg['event'] as Map?)?.cast<String, dynamic>();
+            if (event != null) {
+              final error = await InputInjector().inject(event);
+              if (error != null) {
+                signaling.send(_remoteId, {
+                  'kind': 'relay_control',
+                  'v': 1,
+                  'message': {'type': 'input_error', 'message': error},
+                });
+              }
+            }
+          }
+          break;
+        case 'relay_control':
+          if (from == _remoteId) {
+            final inner = (msg['message'] as Map?)?.cast<String, dynamic>();
+            if (inner != null) await _handleControlMessage(inner);
+          }
+          break;
+        case 'relay_stop':
+          if (from == _remoteId) {
+            _stopRelayCapture();
+            if (_isHost) _relayAuthenticated = false;
+          }
           break;
         case 'ice':
           final c = msg['candidate'] as Map<String, dynamic>;
@@ -661,8 +801,21 @@ class PeerSession extends ChangeNotifier {
     }
   }
 
-  bool _sendControl(Map<String, dynamic> message) =>
-      _sendOn(_dataChannel, RTCDataChannelMessage(jsonEncode(message)));
+  bool _sendControl(Map<String, dynamic> message) {
+    if (_sendOn(_dataChannel, RTCDataChannelMessage(jsonEncode(message)))) {
+      return true;
+    }
+    // 数据通道没开但中继已鉴权：控制消息走信令中继。
+    if ((relayMode || _relayAuthenticated) && _remoteId.isNotEmpty) {
+      signaling.send(_remoteId, {
+        'kind': 'relay_control',
+        'v': 1,
+        'message': message,
+      });
+      return true;
+    }
+    return false;
+  }
 
   bool _sendFileMessage(RTCDataChannelMessage message) =>
       _sendOn(_fileChannel, message);
@@ -961,7 +1114,8 @@ class PeerSession extends ChangeNotifier {
         }
       }
       qualityPreset = await QualitySettings.load();
-      _localStream = await _captureDisplay();
+      // 中继已在捕获时复用同一路流，不重复采集。
+      _localStream ??= await _captureDisplay();
       DiaryLog.instance.add('屏幕捕获成功 tracks=${_localStream!.getTracks().length}');
       // 等授权期间已挂断：停掉刚拿到的流，不往已关闭的 pc 上加轨道。
       if (_pc != pc) {
@@ -1048,12 +1202,22 @@ class PeerSession extends ChangeNotifier {
   /// 主控端发送鼠标/键盘事件（坐标为 0~1 归一化）。
   /// 通道未 open 或已关闭时直接丢弃，不抛错（1.7 起 close 后 send 抛错）。
   void sendInput(Map<String, dynamic> event) {
-    _sendControl({'type': 'input', 'event': event});
+    if (_dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
+      _sendControl({'type': 'input', 'event': event});
+    } else if (relayMode && _remoteId.isNotEmpty) {
+      signaling.send(_remoteId, {
+        'kind': 'relay_input',
+        'v': 1,
+        'event': event,
+      });
+    }
   }
 
   /// 释放本次会话的 peer 资源；信令保持在线，可继续被连/再连。
   Future<void> _teardownPeer() async {
     _connectTimer?.cancel();
+    _relayFallbackTimer?.cancel();
+    _stopRelayCapture();
     _iceGraceTimer?.cancel();
     _stopStats();
     _remoteDescriptionSet = false;
@@ -1132,8 +1296,182 @@ class PeerSession extends ChangeNotifier {
         ));
       }
     }
+    _stopRelayCapture();
+    relayMode = false;
+    relayFrame = null;
+    _relayAuthenticated = false;
+    _relayRequested = false;
     await _teardownPeer();
     _setState(endState, endText);
+  }
+
+  // ---- wss 中继保底 ----
+
+  void _startRelayFallback({required String reason}) {
+    if (_isHost || _remoteId.isEmpty || _relayRequested) return;
+    if (signalingState != SignalingConnectionState.connected) return;
+    _relayRequested = true;
+    DiaryLog.instance.add('启动中继保底：$reason');
+    _setState(SessionState.connecting, '$reason，切换中继模式…');
+    signaling.send(_remoteId, {'kind': 'relay_hello', 'v': 1});
+  }
+
+  Future<void> _onRelayHello(String from) async {
+    // 会话已被别的设备占用时拒绝，不抢现有会话。
+    if (_remoteId.isNotEmpty && from != _remoteId && _authenticated) {
+      signaling.send(from, {
+        'kind': 'relay_auth_result',
+        'v': 1,
+        'ok': false,
+        'reason': '被控端正忙',
+      });
+      return;
+    }
+    _isHost = true;
+    _remoteId = from;
+    _relayChallenge = identity.makeChallenge();
+    signaling.send(from, {
+      'kind': 'relay_challenge',
+      'v': 1,
+      'challenge': _relayChallenge,
+    });
+    DiaryLog.instance.add('收到中继请求 from=$from');
+  }
+
+  Future<void> _onRelayAuth(String from, String response) async {
+    if (!_isHost || from != _remoteId) return;
+    void reject(String reason) {
+      signaling.send(from, {
+        'kind': 'relay_auth_result',
+        'v': 1,
+        'ok': false,
+        'reason': reason,
+      });
+    }
+
+    if (_authLocked) {
+      reject('密码错误次数过多，被控端已临时锁定，请稍后再试');
+      return;
+    }
+    if (!identity.verifyResponse(_relayChallenge, response)) {
+      _authFailures++;
+      if (_authFailures >= 5) {
+        _authLockUntil = DateTime.now().add(const Duration(seconds: 60));
+        _authFailures = 0;
+        DiaryLog.instance.add('中继密码连错 5 次，锁定 60 秒');
+      }
+      reject('密码错误');
+      return;
+    }
+    _authFailures = 0;
+    final consent = onConsentRequest;
+    if (!unattendedAccess && consent != null && !_authenticated) {
+      _setState(SessionState.authenticating, '等待本机确认连接…');
+      final accepted = await consent(_remoteId);
+      if (!accepted) {
+        reject('被控端拒绝了连接');
+        return;
+      }
+    }
+    _relayAuthenticated = true;
+    _authenticated = true;
+    fileTransfer.enabled = allowFiles && sessionAllowFiles;
+    signaling.send(from, {'kind': 'relay_auth_result', 'v': 1, 'ok': true});
+    _setState(SessionState.connected, '中继模式（低帧率），正在共享屏幕');
+    DiaryLog.instance.add('中继鉴权通过，开始帧流');
+    _startRelayCapture();
+  }
+
+  void _startRelayCapture() {
+    _relayTimer?.cancel();
+    _relaySeq = 0;
+    _relayTimer = Timer.periodic(relayFrameInterval, (_) {
+      unawaited(_captureRelayFrame());
+    });
+    unawaited(_captureRelayFrame());
+  }
+
+  void _stopRelayCapture() {
+    _relayTimer?.cancel();
+    _relayTimer = null;
+  }
+
+  Future<void> _captureRelayFrame() async {
+    if (_relayCaptureBusy || !_relayAuthenticated || _disposed) return;
+    _relayCaptureBusy = true;
+    final sw = Stopwatch()..start();
+    try {
+      _localStream ??= await _captureDisplay();
+      final tracks = _localStream!
+          .getVideoTracks()
+          .where((t) => t.enabled)
+          .toList();
+      if (tracks.isEmpty) return;
+      final buffer = await tracks.first.captureFrame();
+      final png = buffer.asUint8List();
+      final decoded = img.decodePng(png);
+      if (decoded == null) return;
+      var image = decoded;
+      if (image.width > _relayWidth) {
+        image = img.copyResize(image, width: _relayWidth);
+      }
+      var quality = _relayQuality;
+      var jpeg = img.encodeJpg(image, quality: quality);
+      // 超限就降质重编，保证单帧不超服务器上限。
+      while (jpeg.length > relayMaxJpegBytes && quality > 34) {
+        quality -= 8;
+        jpeg = img.encodeJpg(image, quality: quality);
+      }
+      if (jpeg.length > relayMaxJpegBytes) return;
+      final adapted = adaptRelayQuality(
+        width: _relayWidth,
+        quality: _relayQuality,
+        frameBytes: jpeg.length,
+        encodeMs: sw.elapsedMilliseconds,
+      );
+      _relayWidth = adapted.$1;
+      _relayQuality = adapted.$2;
+      _relaySeq++;
+      signaling.send(
+        _remoteId,
+        encodeRelayFrame(RelayFrame(
+          seq: _relaySeq,
+          width: image.width,
+          height: image.height,
+          jpeg: jpeg,
+        )),
+      );
+    } catch (e) {
+      DiaryLog.instance.add('中继帧捕获失败 $e');
+    } finally {
+      _relayCaptureBusy = false;
+    }
+  }
+
+  /// 中继控制消息与数据通道共用处理（聊天/剪贴板/提示）。
+  Future<void> _handleControlMessage(Map<String, dynamic> data) async {
+    switch (data['type']) {
+      case 'chat':
+        if (_authenticated) {
+          final text = '${data['text'] ?? ''}';
+          if (text.isNotEmpty) {
+            chatLog.add((text: text, fromRemote: true));
+            onChatMessage?.call(text, true);
+            _notify();
+          }
+        }
+        break;
+      case 'host_notice':
+        if (_authenticated) _setNotice('${data['message'] ?? ''}');
+        break;
+      case 'input_error':
+        if (_authenticated) _setNotice('${data['message'] ?? '对方注入失败'}');
+        break;
+      case 'clipboard':
+      case 'clipboard_image':
+        if (_authenticated) await clipboardSync.handleMessage(data);
+        break;
+    }
   }
 
   @override
