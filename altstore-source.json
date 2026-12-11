@@ -23,12 +23,12 @@
       },
       "versions": [
         {
-          "version": "0.2.7",
-          "buildVersion": "13",
-          "date": "2026-12-11T19:30:00+08:00",
-          "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.7/mydesk-0.2.7-ios-unsigned.ipa",
-          "size": 13875133,
-          "localizedDescription": "mydesk 0.2.7：连接即并行中继保底、直连须真上屏才停中继，修画面不显示。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.7",
+          "version": "0.2.8",
+          "buildVersion": "14",
+          "date": "2026-12-11T20:22:34+08:00",
+          "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.8/mydesk-0.2.8-ios-unsigned.ipa",
+          "size": 13875727,
+          "localizedDescription": "mydesk 0.2.8：信令串行处理、永不停中继保底、看门狗补盲，修双端画面仍不显示。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.8",
           "minOSVersion": "15.0"
         }
       ]
