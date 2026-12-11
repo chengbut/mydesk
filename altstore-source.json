@@ -23,12 +23,12 @@
       },
       "versions": [
         {
-          "version": "0.2.4",
-          "buildVersion": "10",
-          "date": "2026-12-11T13:20:00+08:00",
-          "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.4/mydesk-0.2.4-ios-unsigned.ipa",
-          "size": 13569903,
-          "localizedDescription": "mydesk 0.2.4：直连失败自动中继、免同意连接、控件布局优化。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.4",
+          "version": "0.2.5",
+          "buildVersion": "11",
+          "date": "2026-12-11T15:53:56+08:00",
+          "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.5/mydesk-0.2.5-ios-unsigned.ipa",
+          "size": 13873370,
+          "localizedDescription": "mydesk 0.2.5：无画面自动中继兜底、信令重注册修复、界面尺寸与按钮审计。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.5",
           "minOSVersion": "15.0"
         }
       ]
