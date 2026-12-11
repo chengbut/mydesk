@@ -2043,7 +2043,7 @@ class PeerSession extends ChangeNotifier {
       _lastRelayFrameBytes = jpeg.length;
       if (_relayTxFrames == 1) {
         DiaryLog.instance.add('中继首帧发出 seq=$_relayTxSeq '
-            '${imageWidth}x${imageHeight} ${jpeg.length}字节 '
+            '${imageWidth}x$imageHeight ${jpeg.length}字节 '
             '质=$usedQuality 耗时=${sw.elapsedMilliseconds}ms');
       } else if (_relayTxFrames % 10 == 0) {
         DiaryLog.instance.add('中继出站帧=$_relayTxFrames '
