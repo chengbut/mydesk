@@ -9,6 +9,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Ensure unzip available for flutter-action
+        shell: pwsh
+        run: |
+          $gitUsrBin = "C:\Program Files\Git\usr\bin"
+          if (Test-Path "$gitUsrBin\unzip.exe") {
+            Add-Content -Path $env:GITHUB_PATH -Value $gitUsrBin
+            & "$gitUsrBin\unzip.exe" -v | Select-Object -First 1
+        } else {
+          choco install unzip -y --no-progress
+          unzip -v | Select-Object -First 1
+      }
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
