@@ -594,7 +594,9 @@ class PeerSession extends ChangeNotifier {
       if (_pc != null &&
           from != _remoteId &&
           kind != 'offer' &&
-          kind != 'relay_hello') return;
+          kind != 'relay_hello') {
+        return;
+      }
       switch (kind) {
         case 'peer_offline':
           _setState(SessionState.failed, '对方不在线（未注册到信令服务器）');
