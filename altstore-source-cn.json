@@ -5,7 +5,7 @@
   "description": "mydesk iOS 版发布源。在 SideStore（或 AltStore）里添加本源后，即可一键安装与更新 mydesk。iOS 版为未签名 IPA，需侧载安装；覆盖安装保留数据与设置。",
   "iconURL": "https://ghfast.top/https://raw.githubusercontent.com/chengbut/mydesk/main/assets/icon.webp",
   "website": "https://github.com/chengbut/mydesk",
-  "tintColor": "0A84FF",
+  "tintColor": "#0A84FF",
   "news": [],
   "apps": [
     {
@@ -16,22 +16,45 @@
       "category": "utilities",
       "iconURL": "https://ghfast.top/https://raw.githubusercontent.com/chengbut/mydesk/main/assets/icon.webp",
       "localizedDescription": "mydesk：P2P 远程查看与控制（Windows/macOS/Android/iOS 主控）。iOS 版为未签名 IPA，需经 SideStore（或 AltStore）侧载；覆盖安装保留数据与设置。",
-      "screenshots": [],
       "appPermissions": {
-        "entitlements": [],
-        "privacy": {}
+        "entitlements": [
+          "application-identifier",
+          "com.apple.security.application-groups",
+          "get-task-allow",
+          "keychain-access-groups"
+        ],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "mydesk connects to your signaling server on the local network / Tailscale."
+        }
       },
       "versions": [
         {
           "version": "0.2.10",
           "buildVersion": "16",
-          "date": "2026-12-11T22:26:07+08:00",
+          "date": "2026-12-11T14:26:07Z",
           "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.10/mydesk-0.2.10-ios-unsigned.ipa",
           "size": 13899236,
           "localizedDescription": "mydesk 0.2.10：Windows 被控改原生 GDI 抓屏，绕开 WebRTC 采集崩溃，中继保底画面。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.10",
           "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.2.8",
+          "buildVersion": "14",
+          "date": "2026-12-11T12:22:34Z",
+          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.8/mydesk-0.2.8-ios-unsigned.ipa",
+          "size": 13875727,
+          "localizedDescription": "mydesk 0.2.10：Windows 被控改原生 GDI 抓屏，绕开 WebRTC 采集崩溃，中继保底画面。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.10",
+          "minOSVersion": "15.0"
         }
-      ]
+      ],
+      "beta": false,
+      "version": "0.2.10",
+      "versionDate": "2026-12-11",
+      "versionDescription": "mydesk 0.2.10：Windows 被控改原生 GDI 抓屏，绕开 WebRTC 采集崩溃，中继保底画面。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.10",
+      "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.10/mydesk-0.2.10-ios-unsigned.ipa",
+      "size": 13899236,
+      "tintColor": "#0A84FF",
+      "screenshotURLs": []
     }
   ]
 }
