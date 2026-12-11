@@ -5,16 +5,38 @@ import 'package:flutter/foundation.dart';
 
 /// 更新检查：查 GitHub Releases 最新版，比本机版本新时返回信息，
 /// 由 UI 提示用户去下载。不自动下载、不自动安装。
+class UpdateAsset {
+  const UpdateAsset({
+    required this.name,
+    required this.downloadUrl,
+    required this.size,
+  });
+
+  final String name;
+  final String downloadUrl;
+  final int size;
+}
+
 class UpdateInfo {
   const UpdateInfo({
     required this.latestVersion,
     required this.releaseUrl,
     required this.notes,
+    this.assets = const [],
   });
 
   final String latestVersion;
   final String releaseUrl;
   final String notes;
+  final List<UpdateAsset> assets;
+
+  /// Windows 自动更新用的 zip 资产（mydesk-<版本>-windows.zip）。
+  UpdateAsset? get windowsAsset {
+    for (final a in assets) {
+      if (a.name.endsWith('-windows.zip')) return a;
+    }
+    return null;
+  }
 }
 
 class UpdateChecker {
@@ -37,10 +59,24 @@ class UpdateChecker {
       final map = jsonDecode(body) as Map<String, dynamic>;
       final tag = ('${map['tag_name'] ?? ''}').replaceFirst('v', '');
       if (tag.isEmpty || !_isNewer(tag, currentVersion)) return null;
+      final assets = <UpdateAsset>[];
+      final rawAssets = map['assets'];
+      if (rawAssets is List) {
+        for (final raw in rawAssets) {
+          if (raw is Map) {
+            assets.add(UpdateAsset(
+              name: '${raw['name'] ?? ''}',
+              downloadUrl: '${raw['browser_download_url'] ?? ''}',
+              size: (raw['size'] as num?)?.toInt() ?? 0,
+            ));
+          }
+        }
+      }
       return UpdateInfo(
         latestVersion: tag,
         releaseUrl: '${map['html_url'] ?? ''}',
         notes: '${map['body'] ?? ''}',
+        assets: assets,
       );
     } catch (_) {
       return null;

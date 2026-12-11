@@ -55,6 +55,19 @@ FAIL_WINDOW_S = 60
 BAN_THRESHOLD = int(os.environ.get("MYDESK_BAN_THRESHOLD", "5"))
 BAN_S = int(os.environ.get("MYDESK_BAN_MS", "60000")) / 1000.0
 STARTED_AT = time.time()
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signaling.log")
+_log_lock = threading.Lock()
+
+
+def log(msg):
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
+    print(line, flush=True)
+    try:
+        with _log_lock:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:
+        pass
 
 peers = {}  # deviceId -> Client
 claims = {}  # deviceId -> authClaim (TOFU)
@@ -68,13 +81,18 @@ def sha256hex(s):
 
 
 def health_json():
+    now = time.time()
     with state_lock:
         n = len(peers)
+        banned = sum(1 for f in failures.values() if f["banned_until"] > now)
+        st = dict(stats)
     return {
         "ok": True,
         "peers": n,
-        "uptime": int(time.time() - STARTED_AT),
+        "uptime": int(now - STARTED_AT),
         "protocolVersion": PROTOCOL_VERSION,
+        "stats": st,
+        "bannedIps": banned,
     }
 
 
@@ -223,12 +241,14 @@ def handle_register(client, msg):
     used_nonce = client.take_nonce()
 
     def fail(code):
+        log(f"register failed code={code} device={msg.get('deviceId')} from {client.ip}")
         if code == "auth_failed":
             note_auth_failure(client.ip)
         client.send_json({"type": "error", "code": code})
         client.send_nonce()
 
     if is_banned(client.ip):
+        log(f"register banned device={msg.get('deviceId')} from {client.ip}")
         client.send_json({"type": "error", "code": "register_banned"})
         client.send_nonce()
         return
@@ -285,7 +305,7 @@ def handle_register(client, msg):
         client.device_id = device_id
         peers[device_id] = client
         peer_ids = list(peers)
-    print(f"register {device_id} peers={peer_ids}", flush=True)
+    log(f"register {device_id} from {client.ip} peers={peer_ids}")
     client.send_json({"type": "registered", "deviceId": device_id, "v": PROTOCOL_VERSION})
     # Do NOT send a fresh nonce after success: 0.2.0 clients re-register on
     # every auth_nonce, which looped until rate_limited. Nonces are only
@@ -424,6 +444,7 @@ def main():
     print(f"mydesk signaling listening on {scheme}://0.0.0.0:{PORT} (health: /health, protocol v{PROTOCOL_VERSION})", flush=True)
     while True:
         conn, addr = srv.accept()
+        conn.settimeout(90)
         ip = addr[0] if addr else "unknown"
         if ssl_ctx is not None:
             try:

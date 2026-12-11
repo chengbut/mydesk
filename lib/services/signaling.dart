@@ -109,7 +109,6 @@ class WebSocketSignaling implements SignalingClient {
   Timer? _nonceTimer;
   int _generation = 0;
   int _reconnectAttempt = 0;
-  int _urlIndex = 0;
   Timer? _registerTimer;
   Timer? _reconnectTimer;
   Timer? _heartbeatTimer;
@@ -178,19 +177,40 @@ class WebSocketSignaling implements SignalingClient {
           .map((e) => e.trim())
           .where((e) => e.isNotEmpty)
           .toList();
-      final target = candidates[_urlIndex % candidates.length];
-      _urlIndex++;
-      DiaryLog.instance.add('信令尝试 $target 设备=$_deviceId');
-      final channel = WebSocketChannel.connect(Uri.parse(target));
-      _channel = channel;
-      // 先订阅再 register，避免注册后对方立刻发来的信令丢失；
-      // 握手期出错也走统一的断线处理。
-      _subscription = channel.stream.listen(
-        (raw) => _onRawMessage(generation, raw),
-        onError: (Object _, StackTrace __) => _handleDrop(generation),
-        onDone: () => _handleDrop(generation),
-      );
-      await channel.ready.timeout(const Duration(seconds: 6));
+      // 每轮都从第一个地址（Tailscale）开始依次试，失败立刻换下一个，
+      // 不再轮转到旧局域网地址白等退避（手机不在局域网时曾被拖几十秒）。
+      WebSocketChannel? channel;
+      Object? lastError;
+      for (final target in candidates) {
+        DiaryLog.instance.add('信令尝试 $target 设备=$_deviceId');
+        final candidate = WebSocketChannel.connect(Uri.parse(target));
+        _channel = candidate;
+        // 先订阅再等握手，避免服务器下发的 auth_nonce 丢失；
+        // 试探失败的候选连接出错不走断线处理（_channel 已切走）。
+        _subscription = candidate.stream.listen(
+          (raw) => _onRawMessage(generation, raw),
+          onError: (Object _, StackTrace __) {
+            if (_channel == candidate) _handleDrop(generation);
+          },
+          onDone: () {
+            if (_channel == candidate) _handleDrop(generation);
+          },
+        );
+        try {
+          await candidate.ready.timeout(const Duration(seconds: 6));
+          channel = candidate;
+          break;
+        } catch (e) {
+          lastError = e;
+          if (_channel == candidate) _channel = null;
+          final sub = _subscription;
+          _subscription = null;
+          unawaited(sub?.cancel() ?? Future<void>.value());
+          unawaited(candidate.sink.close().catchError((Object _) {}));
+          if (_closed || generation != _generation) return;
+        }
+      }
+      if (channel == null) throw lastError ?? StateError('no signaling url');
       if (_closed || generation != _generation) return;
       // 新服务器先下发 auth_nonce，收到后再带 proof 注册；
       // 旧服务器不下发 nonce，1.5 秒后退化为裸注册兼容。

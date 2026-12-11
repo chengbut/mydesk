@@ -44,8 +44,13 @@ class AppSettings {
   /// 自适应码率：按会话统计的丢包/RTT 在画质档位间自动升降。
   bool adaptiveBitrate;
 
-  /// 台式机（node）的 Tailscale 地址 + 局域网回退。
+  /// 默认信令地址顺序：Tailscale Funnel 公网 wss（手机不开
+  /// Tailscale 也能连）→ 台式机 Tailscale 地址 → 局域网回退。
   static const defaultSignalingUrls =
+      'wss://windows.taild216cb.ts.net,ws://100.114.172.20:8080,ws://192.168.31.123:8080';
+
+  /// 旧版默认地址（存量设置若等于它，自动迁移到新默认）。
+  static const _legacyDefaultSignalingUrls =
       'ws://100.114.172.20:8080,ws://192.168.31.123:8080,ws://192.168.31.122:8080';
 
   static const _kSignaling = 'settings_signaling_urls';
@@ -59,10 +64,17 @@ class AppSettings {
   static const _kAudio = 'settings_audio_enabled';
   static const _kAdaptive = 'settings_adaptive_bitrate';
 
+  static String _migrateSignaling(String? saved) {
+    if (saved == null || saved == _legacyDefaultSignalingUrls) {
+      return defaultSignalingUrls;
+    }
+    return saved;
+  }
+
   static Future<AppSettings> load() async {
     final prefs = await SharedPreferences.getInstance();
     return AppSettings(
-      signalingUrls: prefs.getString(_kSignaling) ?? defaultSignalingUrls,
+      signalingUrls: _migrateSignaling(prefs.getString(_kSignaling)),
       turnUrl: prefs.getString(_kTurnUrl) ?? '',
       turnUsername: prefs.getString(_kTurnUser) ?? '',
       turnCredential: prefs.getString(_kTurnCred) ?? '',

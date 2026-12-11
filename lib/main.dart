@@ -14,6 +14,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'services/app_settings.dart';
+import 'services/auto_update.dart';
 import 'services/connection_history.dart';
 import 'services/device_identity.dart';
 import 'services/diary_log.dart';
@@ -36,7 +37,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.1';
+const kAppVersion = '0.2.2';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -481,6 +482,7 @@ class _HomePageState extends State<HomePage> {
   List<ConnectionHistoryEntry> _history = const [];
   final Map<String, bool> _presence = {};
   UpdateInfo? _updateInfo;
+  String? _updateStatus;
   String? _onlineError;
   bool _diaryEnabled = false;
   String _diaryStatus = '';
@@ -525,7 +527,11 @@ class _HomePageState extends State<HomePage> {
       _qualityPreset = qualityPreset;
       _settings = settings;
     });
-    // 更新检查（只提示不自动下载），失败静默。
+    // 更新检查：Windows 真自动更新（自动下载+替换+重启），
+    // 其他平台只提示（iOS 引导 SideStore 源更新），失败静默。
+    WindowsAutoUpdater.start(kAppVersion, onStatus: (status) {
+      if (mounted) setState(() => _updateStatus = status);
+    });
     unawaited(UpdateChecker.check(kAppVersion).then((info) {
       if (mounted && info != null) setState(() => _updateInfo = info);
     }));
@@ -1404,8 +1410,12 @@ class _HomePageState extends State<HomePage> {
                             radius: 22,
                             padding: const EdgeInsets.all(18),
                             child: Text(
-                              '有新版本 v${_updateInfo!.latestVersion}，'
-                              '请到 GitHub 发布页下载：${_updateInfo!.releaseUrl}',
+                              _updateStatus ??
+                                  (_isIOS
+                                      ? '有新版本 v${_updateInfo!.latestVersion}，'
+                                          '请打开 SideStore 刷新 mydesk 源后更新'
+                                      : '有新版本 v${_updateInfo!.latestVersion}，'
+                                          '请到 GitHub 发布页下载：${_updateInfo!.releaseUrl}'),
                               style: const TextStyle(color: Colors.white),
                             ),
                           ),
