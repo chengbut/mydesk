@@ -802,7 +802,11 @@ class PeerSession extends ChangeNotifier {
     final kind = msg['kind'] as String?;
     final from = msg['from'] as String? ?? '';
     try {
-      DiaryLog.instance.add('收到信令 $kind from=$from');
+      // relay_frame/relay_input 高频不逐条记（帧/输入计数另有汇总），
+      // 否则 500 条日志环几分钟被刷爆、关键证据被挤出。
+      if (kind != 'relay_frame' && kind != 'relay_input') {
+        DiaryLog.instance.add('收到信令 $kind from=$from');
+      }
       // 会话进行中只认当前对端的后续信令，防第三个设备注入 answer/ICE
       // 干扰现有连接（新 offer 是新连接请求，单独在 offer 分支处理）。
       if (_pc != null &&

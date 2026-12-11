@@ -503,8 +503,10 @@ class WebSocketSignaling implements SignalingClient {
       }
       try {
         _channel?.sink.add(jsonEncode({'type': 'ping'}));
+        // 上一 ping 未回 pong 时不重置计时，否则每周期重置
+        // 导致 1.5 周期半开判定永不触发（审计实锤 bug）。
+        if (!_awaitingPong) _pingSentAt = DateTime.now();
         _awaitingPong = true;
-        _pingSentAt = DateTime.now();
       } catch (_) {
         _handleDrop(generation);
       }
