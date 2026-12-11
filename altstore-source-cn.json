@@ -23,12 +23,12 @@
       },
       "versions": [
         {
-          "version": "0.2.1",
-          "buildVersion": "7",
-          "date": "2026-12-11T11:00:00+08:00",
-          "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/mydesk/releases/download/v0.2.1/mydesk-0.2.1-ios-unsigned.ipa",
-          "size": 13318023,
-          "localizedDescription": "mydesk 0.2.1：修复信令注册死循环。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.1"
+          "version": "0.2.2",
+          "buildVersion": "8",
+          "date": "2026-12-11T11:48:00+08:00",
+          "downloadURL": "https://gh-proxy.com/https://github.com/chengbut/mydesk/releases/download/v0.2.2/mydesk-0.2.2-ios-unsigned.ipa",
+          "size": 13330211,
+          "localizedDescription": "mydesk 0.2.2：免 VPN 公网信令默认地址、双端自动更新、iOS 屏幕共享扩展。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.2"
         }
       ]
     }
