@@ -28,7 +28,8 @@
           "date": "2026-12-11T13:20:00+08:00",
           "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.4/mydesk-0.2.4-ios-unsigned.ipa",
           "size": 13569903,
-          "localizedDescription": "mydesk 0.2.4：直连失败自动中继、免同意连接、控件布局优化。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.4"
+          "localizedDescription": "mydesk 0.2.4：直连失败自动中继、免同意连接、控件布局优化。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.4",
+          "minOSVersion": "15.0"
         }
       ]
     }
