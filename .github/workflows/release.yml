@@ -28,12 +28,12 @@ jobs:
             gh release create v0.2.6 --title "mydesk v0.2.6" \
               --notes-file docs/release-notes-v0.2.6.md --latest
           fi
-      - name: Attach build artifacts from run 48758016990
+      - name: Attach build artifacts from run 48764552239
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p artifacts && cd artifacts
-          gh run download 48758016990 --repo chengbut/mydesk
+          gh run download 48764552239 --repo chengbut/mydesk
           ls -R
           if [ -d mydesk-windows ]; then (cd mydesk-windows && zip -r ../mydesk-0.2.6-windows.zip .); fi
           if [ -f mydesk-android-apk/app-release.apk ]; then cp mydesk-android-apk/app-release.apk mydesk-0.2.6-android.apk; fi
