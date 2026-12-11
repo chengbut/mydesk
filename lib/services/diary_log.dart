@@ -20,6 +20,7 @@ class DiaryLog {
   final List<String> _entries = [];
   bool _loaded = false;
   bool _uploading = false;
+  Timer? _persistTimer;
   String appVersion = '';
 
   List<String> get entries => List.unmodifiable(_entries);
@@ -41,7 +42,11 @@ class DiaryLog {
     if (_entries.length > 500) {
       _entries.removeRange(0, _entries.length - 500);
     }
-    unawaited(_persist());
+    // 落盘节流：高频日志合并为 2 秒一次全量写，不再每条写 500 行。
+    _persistTimer ??= Timer(const Duration(seconds: 2), () {
+      _persistTimer = null;
+      unawaited(_persist());
+    });
   }
 
   Future<void> _persist() async {

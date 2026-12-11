@@ -60,7 +60,7 @@ class WebSocketSignaling implements SignalingClient {
   WebSocketSignaling(
     this.url, {
     this.heartbeatInterval = const Duration(seconds: 25),
-    this.initialReconnectDelay = const Duration(seconds: 1),
+    this.initialReconnectDelay = const Duration(milliseconds: 500),
     this.maxReconnectDelay = const Duration(seconds: 30),
     this.authClaim,
     this.authProof,
@@ -260,7 +260,7 @@ class WebSocketSignaling implements SignalingClient {
           },
         );
         try {
-          await candidate.ready.timeout(const Duration(seconds: 6));
+          await candidate.ready.timeout(const Duration(seconds: 4));
           channel = candidate;
           break;
         } catch (e) {

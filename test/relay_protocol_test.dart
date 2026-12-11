@@ -87,7 +87,7 @@ void main() {
     final up = adaptRelayQuality(
       width: 1024,
       quality: 50,
-      frameBytes: 80 * 1024,
+      frameBytes: 60 * 1024,
       encodeMs: 120,
     );
     expect(up.$1, greaterThan(1024));
@@ -101,6 +101,15 @@ void main() {
     );
     expect(floor.$1, 800);
     expect(floor.$2, greaterThanOrEqualTo(38));
+  });
+
+  test('relay pacing delay adapts to frame size and elapsed', () {
+    expect(relayNextDelay(frameBytes: 60 * 1024, elapsedMs: 50),
+        const Duration(milliseconds: 150));
+    expect(relayNextDelay(frameBytes: 300 * 1024, elapsedMs: 100),
+        const Duration(milliseconds: 500));
+    expect(relayNextDelay(frameBytes: 60 * 1024, elapsedMs: 500),
+        const Duration(milliseconds: 60));
   });
 
   test('seq resync: stale gap accepts restarted seq (0.2.4 host)', () {

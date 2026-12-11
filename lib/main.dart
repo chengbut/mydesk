@@ -3309,6 +3309,11 @@ class _RemotePageState extends State<RemotePage> {
                           frame,
                           fit: BoxFit.contain,
                           gaplessPlayback: true,
+                          // 按显示宽解码，省内存/CPU；放大时仍可接受。
+                          cacheWidth: (constraints.maxWidth *
+                                  MediaQuery.devicePixelRatioOf(context))
+                              .round()
+                              .clamp(320, 1920),
                           width: constraints.maxWidth,
                           height: constraints.maxHeight,
                         ),

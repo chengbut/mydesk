@@ -30,8 +30,8 @@ class RelayFrame {
 /// 单帧 JPEG 上限：base64 后约 560KB，服务器单条上限 768KB 内。
 const int relayMaxJpegBytes = 420 * 1024;
 
-/// 中继目标帧间隔：约 3fps，低帧率保底，明确标注模式。
-const Duration relayFrameInterval = Duration(milliseconds: 350);
+/// 中继目标帧间隔：约 5fps（配合单帧字节预算下调，线速不升反降）。
+const Duration relayFrameInterval = Duration(milliseconds: 200);
 
 Map<String, dynamic> encodeRelayFrame(RelayFrame frame) => {
       'kind': 'relay_frame',
@@ -108,12 +108,22 @@ List<int> relayDownscaleWidths(int startWidth) {
   var wi = widths.indexOf(width);
   if (wi < 0) wi = 2;
   var q = quality;
-  if (encodeMs > 700 || frameBytes > 300 * 1024) {
+  if (encodeMs > 500 || frameBytes > 110 * 1024) {
     if (wi > 0) wi--;
     if (q > 42) q -= 8;
-  } else if (encodeMs < 250 && frameBytes < 140 * 1024) {
+  } else if (encodeMs < 200 && frameBytes < 70 * 1024) {
     if (wi < widths.length - 1) wi++;
     if (q < 66) q += 4;
   }
   return (widths[wi], q.clamp(38, 72));
+}
+
+/// 自激调度下一帧延迟：目标间隔减本帧耗时，钳 60–600ms。
+/// 大帧/慢编码自动拉长间隔防队头阻塞，小帧快编码提到约 5fps。
+Duration relayNextDelay({required int frameBytes, required int elapsedMs}) {
+  var target = relayFrameInterval.inMilliseconds;
+  if (frameBytes > 160 * 1024) target = 450;
+  if (frameBytes > 260 * 1024) target = 600;
+  final delay = target - elapsedMs;
+  return Duration(milliseconds: delay.clamp(60, 600));
 }

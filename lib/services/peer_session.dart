@@ -30,6 +30,48 @@ enum SessionState { idle, connecting, authenticating, connected, failed }
 /// - 剪贴板同步与文件传输都以密码校验通过为门：auth 前不 start、
 ///   file 通道 enabled=false，未鉴权连接不许读写本机剪贴板/收文件。
 /// - 文件走独立 'file' 数据通道，大文件不堵 control 通道的输入事件。
+
+/// 中继帧编码（isolate 内执行，借鉴 CrossDesk 硬件编解码思路的
+/// 软件版：编解码不占 UI/信令线程）。解码->缩放->JPEG 全在此，
+/// 主 isolate 只收字节。yuv420 省字节，average 降采样保文字。
+Map<String, Object?> encodeRelayJpegIsolate((Uint8List, int, int) args) {
+  final (raw, targetWidth, startQuality) = args;
+  final decoded = img.decodeImage(raw);
+  if (decoded == null) {
+    final magic = raw.take(8).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
+    return {'error': '无法解码抓帧 字节=${raw.length} 魔数=$magic'};
+  }
+  for (final width in relayDownscaleWidths(targetWidth)) {
+    final candidate = decoded.width > width
+        ? img.copyResize(decoded,
+            width: width, interpolation: img.Interpolation.average)
+        : decoded;
+    var quality = startQuality;
+    var encoded = img.encodeJpg(candidate,
+        quality: quality, chroma: img.JpegChroma.yuv420);
+    while (encoded.length > relayMaxJpegBytes && quality > 34) {
+      quality -= 8;
+      encoded = img.encodeJpg(candidate,
+          quality: quality, chroma: img.JpegChroma.yuv420);
+    }
+    if (encoded.length <= relayMaxJpegBytes) {
+      return {
+        'jpeg': encoded,
+        'w': candidate.width,
+        'h': candidate.height,
+        'quality': quality,
+        'width': width,
+        'srcW': decoded.width,
+        'srcH': decoded.height,
+      };
+    }
+  }
+  return {
+    'error': '帧降到最小宽仍超限 源=${decoded.width}x${decoded.height}',
+    'tooBig': true,
+  };
+}
+
 class PeerSession extends ChangeNotifier {
   PeerSession({
     required this.identity,
@@ -217,6 +259,10 @@ class PeerSession extends ChangeNotifier {
   bool _relayAuthFailed = false;
   String _relayChallenge = '';
   Timer? _relayTimer;
+  bool _relayCaptureActive = false;
+  Map<String, dynamic>? _pendingRelayMove;
+  Timer? _relayMoveTimer;
+  DateTime? _lastRelayMoveAt;
 
   /// 无画面看门狗（主控端）：连接后周期检查直连是否真出帧，
   /// 没画面就启动/重发中继——以“有没有画面”为准，不以鉴权为准。
@@ -288,6 +334,7 @@ class PeerSession extends ChangeNotifier {
   int _relayRxFrames = 0;
   int _relayRxBytes = 0;
   int _relayRxDropped = 0;
+  int _lastRelayFrameBytes = 0;
 
   String get transportModeText => relayMode
       ? '中继模式（低帧率${relayFps > 0 ? ' ${relayFps.toStringAsFixed(1)}fps' : ''}）'
@@ -1458,12 +1505,40 @@ class PeerSession extends ChangeNotifier {
     if (_dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
       _sendControl({'type': 'input', 'event': event});
     } else if (relayMode && _remoteId.isNotEmpty) {
-      signaling.send(_remoteId, {
-        'kind': 'relay_input',
-        'v': 1,
-        'event': event,
-      });
+      // move 合并节流：拖动事件可达 60/s，服务器非中继桶 10/s
+      // 超限直接断 WS。只保留最新坐标 125ms 发一条；
+      // down/up/click/key 立即发且先冲掉待发 move 保顺序。
+      if (event['type'] == 'move') {
+        _pendingRelayMove = event;
+        final last = _lastRelayMoveAt;
+        final wait = last == null
+            ? Duration.zero
+            : const Duration(milliseconds: 125) -
+                DateTime.now().difference(last);
+        if (wait <= Duration.zero) {
+          _flushRelayMove();
+        } else {
+          _relayMoveTimer ??= Timer(wait, _flushRelayMove);
+        }
+        return;
+      }
+      _flushRelayMove();
+      _sendRelayInput(event);
     }
+  }
+
+  void _sendRelayInput(Map<String, dynamic> event) {
+    signaling.send(_remoteId, {'kind': 'relay_input', 'v': 1, 'event': event});
+  }
+
+  void _flushRelayMove() {
+    _relayMoveTimer?.cancel();
+    _relayMoveTimer = null;
+    final move = _pendingRelayMove;
+    _pendingRelayMove = null;
+    if (move == null || _remoteId.isEmpty) return;
+    _lastRelayMoveAt = DateTime.now();
+    _sendRelayInput(move);
   }
 
   /// 释放本次会话的 peer 资源；信令保持在线，可继续被连/再连。
@@ -1830,14 +1905,25 @@ class PeerSession extends ChangeNotifier {
   }
 
   void _startRelayCapture() {
-    // 不重置 _relayTxSeq：同一会话内重发 hello/重新鉴权后继续编号，
-    // 否则主控会把从 1 重来的帧判成旧帧全部丢弃。序号只在
-    // 新会话/断开时由 _resetRelayState 清零。
-    final alreadyRunning = _relayTimer != null;
+    // 不重置 _relayTxSeq：同一会话内重发 hello/重新鉴权后继续编号。
+    final alreadyRunning = _relayCaptureActive;
+    _relayCaptureActive = true;
     _relayTimer?.cancel();
-    _relayTimer = Timer.periodic(relayFrameInterval, (_) {
-      // busy 闩锁看门狗：抓帧卡死超过 6 秒强制释放并作废该代，
-      // 不许一帧卡死整场中继再无帧（旧版闩锁无超时）。
+    DiaryLog.instance.add('中继帧流${alreadyRunning ? '重启' : '启动'} '
+        'txSeq=$_relayTxSeq 宽=$_relayWidth 质=$_relayQuality');
+    if (_relayCaptureBusy) {
+      _scheduleNextRelayCapture(_lastRelayFrameBytes, 0);
+    } else {
+      unawaited(_captureRelayFrame());
+    }
+  }
+
+  void _scheduleNextRelayCapture(int frameBytes, int elapsedMs) {
+    if (!_relayCaptureActive || _disposed) return;
+    _relayTimer?.cancel();
+    _relayTimer = Timer(
+        relayNextDelay(frameBytes: frameBytes, elapsedMs: elapsedMs), () {
+      // busy 闩锁看门狗：抓帧卡死超过 6 秒强制释放并作废该代。
       if (_relayCaptureBusy &&
           _relayCaptureBusySince != null &&
           DateTime.now().difference(_relayCaptureBusySince!).inSeconds >= 6) {
@@ -1849,13 +1935,11 @@ class PeerSession extends ChangeNotifier {
       }
       unawaited(_captureRelayFrame());
     });
-    DiaryLog.instance.add('中继帧流${alreadyRunning ? '重启' : '启动'} '
-        'txSeq=$_relayTxSeq 宽=$_relayWidth 质=$_relayQuality');
-    unawaited(_captureRelayFrame());
   }
 
   void _stopRelayCapture() {
-    final wasRunning = _relayTimer != null;
+    final wasRunning = _relayCaptureActive;
+    _relayCaptureActive = false;
     _relayTimer?.cancel();
     _relayTimer = null;
     _relayCaptureGeneration++;
@@ -1901,52 +1985,28 @@ class PeerSession extends ChangeNotifier {
         _logCaptureFailure('captureFrame 返回空缓冲');
         return;
       }
-      // decodeImage 按魔数识别 PNG/JPEG/BMP/WebP 等格式，
-      // 不再假设 captureFrame 必给 PNG（各平台实现不一致，
-      // 旧版 decodePng 失败静默 return，一帧都发不出去）。
-      final decoded = img.decodeImage(raw);
-      if (decoded == null) {
-        final magic = raw
-            .take(8)
-            .map((b) => b.toRadixString(16).padLeft(2, '0'))
-            .join(' ');
-        _logCaptureFailure('无法解码抓帧 字节=${raw.length} 魔数=$magic');
+      // 编解码进 isolate：不堵 UI/输入/心跳（CrossDesk 硬编思路）。
+      final result = await compute(
+          encodeRelayJpegIsolate, (raw, _relayWidth, _relayQuality));
+      if (generation != _relayCaptureGeneration) return;
+      if (result['error'] != null) {
+        _logCaptureFailure('${result['error']}');
+        if (result['tooBig'] == true) {
+          _relayWidth = 480;
+          _relayQuality = 38;
+        }
         return;
       }
-      // 超限先降质、再降宽重试，直到塞进服务器上限；
-      // 实在塞不进才丢帧，且必须留痕并把目标宽度降下来。
-      img.Image? image;
-      Uint8List? jpeg;
-      var usedQuality = _relayQuality;
-      for (final width in relayDownscaleWidths(_relayWidth)) {
-        final candidate = decoded.width > width
-            ? img.copyResize(decoded, width: width)
-            : decoded;
-        var quality = _relayQuality;
-        var encoded = img.encodeJpg(candidate, quality: quality);
-        while (encoded.length > relayMaxJpegBytes && quality > 34) {
-          quality -= 8;
-          encoded = img.encodeJpg(candidate, quality: quality);
-        }
-        if (encoded.length <= relayMaxJpegBytes) {
-          image = candidate;
-          jpeg = encoded;
-          usedQuality = quality;
-          if (width < _relayWidth) {
-            DiaryLog.instance.add('中继帧超限降宽 $_relayWidth->$width '
-                '质=$quality 字节=${encoded.length}');
-            _relayWidth = width;
-          }
-          break;
-        }
+      final jpeg = result['jpeg'] as Uint8List;
+      final usedQuality = result['quality'] as int;
+      final usedWidth = result['width'] as int;
+      if (usedWidth < _relayWidth) {
+        DiaryLog.instance.add('中继帧超限降宽 $_relayWidth->$usedWidth '
+            '质=$usedQuality 字节=${jpeg.length}');
+        _relayWidth = usedWidth;
       }
-      if (image == null || jpeg == null) {
-        _logCaptureFailure('帧降到最小宽仍超限 '
-            '源=${decoded.width}x${decoded.height} 上限=$relayMaxJpegBytes');
-        _relayWidth = 480;
-        _relayQuality = 38;
-        return;
-      }
+      // 实际质量回写：避免每帧重复降质重试编码。
+      _relayQuality = usedQuality;
       final adapted = adaptRelayQuality(
         width: _relayWidth,
         quality: _relayQuality,
@@ -1955,6 +2015,8 @@ class PeerSession extends ChangeNotifier {
       );
       _relayWidth = adapted.$1;
       _relayQuality = adapted.$2;
+      final imageWidth = result['w'] as int;
+      final imageHeight = result['h'] as int;
       if (generation != _relayCaptureGeneration || !_relayAuthenticated) {
         return;
       }
@@ -1967,16 +2029,17 @@ class PeerSession extends ChangeNotifier {
         _remoteId,
         encodeRelayFrame(RelayFrame(
           seq: _relayTxSeq,
-          width: image.width,
-          height: image.height,
+          width: imageWidth,
+          height: imageHeight,
           jpeg: jpeg,
         )),
       );
       _relayTxFrames++;
       _relayTxBytes += jpeg.length;
+      _lastRelayFrameBytes = jpeg.length;
       if (_relayTxFrames == 1) {
         DiaryLog.instance.add('中继首帧发出 seq=$_relayTxSeq '
-            '${image.width}x${image.height} ${jpeg.length}字节 '
+            '${imageWidth}x${imageHeight} ${jpeg.length}字节 '
             '质=$usedQuality 耗时=${sw.elapsedMilliseconds}ms');
       } else if (_relayTxFrames % 10 == 0) {
         DiaryLog.instance.add('中继出站帧=$_relayTxFrames '
@@ -1993,6 +2056,8 @@ class PeerSession extends ChangeNotifier {
       if (generation == _relayCaptureGeneration) {
         _relayCaptureBusy = false;
         _relayCaptureBusySince = null;
+        _scheduleNextRelayCapture(
+            _lastRelayFrameBytes, sw.elapsedMilliseconds);
       }
     }
   }
