@@ -49,9 +49,16 @@ class AppSettings {
   static const defaultSignalingUrls =
       'wss://windows.taild216cb.ts.net,ws://100.114.172.20:8080,ws://192.168.31.123:8080';
 
-  /// 旧版默认地址（存量设置若等于它，自动迁移到新默认）。
-  static const _legacyDefaultSignalingUrls =
-      'ws://100.114.172.20:8080,ws://192.168.31.123:8080,ws://192.168.31.122:8080';
+  /// 旧版默认地址集合（0.2.2 之前写死在 App 里的 Tailscale/LAN
+  /// 地址）。存量设置只要全部由这些地址组成——不管顺序、个数，
+  /// 包括被收窄成单个 Tailscale 地址的情况——就视为旧默认，
+  /// 自动迁移到新默认，用户更新后什么都不用填。用户自己填的
+  /// 其他地址不在集合内，不会被覆盖。
+  static const _legacySignalingUrls = {
+    'ws://100.114.172.20:8080',
+    'ws://192.168.31.123:8080',
+    'ws://192.168.31.122:8080',
+  };
 
   static const _kSignaling = 'settings_signaling_urls';
   static const _kTurnUrl = 'settings_turn_url';
@@ -64,8 +71,16 @@ class AppSettings {
   static const _kAudio = 'settings_audio_enabled';
   static const _kAdaptive = 'settings_adaptive_bitrate';
 
-  static String _migrateSignaling(String? saved) {
-    if (saved == null || saved == _legacyDefaultSignalingUrls) {
+  /// 存量信令设置迁移：无存量、为空、或全部是旧默认地址时，
+  /// 返回新默认（Funnel 优先）；含用户自填地址时原样保留。
+  static String migrateSignaling(String? saved) {
+    if (saved == null) return defaultSignalingUrls;
+    final urls = saved
+        .split(',')
+        .map((u) => u.trim())
+        .where((u) => u.isNotEmpty)
+        .toList();
+    if (urls.isEmpty || urls.every(_legacySignalingUrls.contains)) {
       return defaultSignalingUrls;
     }
     return saved;
@@ -74,7 +89,7 @@ class AppSettings {
   static Future<AppSettings> load() async {
     final prefs = await SharedPreferences.getInstance();
     return AppSettings(
-      signalingUrls: _migrateSignaling(prefs.getString(_kSignaling)),
+      signalingUrls: migrateSignaling(prefs.getString(_kSignaling)),
       turnUrl: prefs.getString(_kTurnUrl) ?? '',
       turnUsername: prefs.getString(_kTurnUser) ?? '',
       turnCredential: prefs.getString(_kTurnCred) ?? '',
