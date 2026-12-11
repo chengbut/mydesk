@@ -23,12 +23,12 @@
       },
       "versions": [
         {
-          "version": "0.2.8",
-          "buildVersion": "14",
-          "date": "2026-12-11T20:22:34+08:00",
-          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.8/mydesk-0.2.8-ios-unsigned.ipa",
-          "size": 13875727,
-          "localizedDescription": "mydesk 0.2.8：信令串行处理、永不停中继保底、看门狗补盲，修双端画面仍不显示。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.8",
+          "version": "0.2.10",
+          "buildVersion": "16",
+          "date": "2026-12-11T22:26:07+08:00",
+          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.10/mydesk-0.2.10-ios-unsigned.ipa",
+          "size": 13899236,
+          "localizedDescription": "mydesk 0.2.10：Windows 被控改原生 GDI 抓屏，绕开 WebRTC 采集崩溃，中继保底画面。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.10",
           "minOSVersion": "15.0"
         }
       ]
