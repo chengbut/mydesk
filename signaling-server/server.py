@@ -287,7 +287,9 @@ def handle_register(client, msg):
         peer_ids = list(peers)
     print(f"register {device_id} peers={peer_ids}", flush=True)
     client.send_json({"type": "registered", "deviceId": device_id, "v": PROTOCOL_VERSION})
-    client.send_nonce()
+    # Do NOT send a fresh nonce after success: 0.2.0 clients re-register on
+    # every auth_nonce, which looped until rate_limited. Nonces are only
+    # issued on connect and after a failed register (for the retry).
 
 
 def handle_message(client, text):

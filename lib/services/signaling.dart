@@ -95,6 +95,17 @@ class WebSocketSignaling implements SignalingClient {
   bool _closed = false;
   bool _connecting = false;
   bool _authRejected = false;
+
+  /// 本连接已发出 register、正在等 registered/error 确认。
+  /// 期间再收到 auth_nonce 不重复注册（0.2.0 服务器成功后多发 nonce
+  /// 曾导致注册死循环刷满限速）。
+  bool _registerInFlight = false;
+
+  /// 本连接已注册成功的设备号；同号不重复 register。
+  String? _registeredDeviceId;
+
+  /// 刚被服务器限速：下一次重连走长退避，避免立刻重连再被踢。
+  bool _rateLimited = false;
   Timer? _nonceTimer;
   int _generation = 0;
   int _reconnectAttempt = 0;
@@ -142,8 +153,9 @@ class WebSocketSignaling implements SignalingClient {
     final deviceChanged = _deviceId != deviceId;
     _deviceId = deviceId;
     if (_state == SignalingConnectionState.connected) {
-      // 已在线只换设备号：重新 register 即可，不重建连接。
-      if (deviceChanged) _sendRegister();
+      // 已在线只换设备号：新号需要新的 nonce 才能带 proof 注册，
+      // 服务器成功后不再下发 nonce，故断开重连走完整注册流程。
+      if (deviceChanged) _handleDrop(_generation);
       return;
     }
     if (_connecting) return;
@@ -157,6 +169,8 @@ class WebSocketSignaling implements SignalingClient {
   Future<void> _attemptConnect() async {
     if (_closed || _connecting) return;
     _connecting = true;
+    _registerInFlight = false;
+    _registeredDeviceId = null;
     final generation = ++_generation;
     try {
       final candidates = url
@@ -204,16 +218,34 @@ class WebSocketSignaling implements SignalingClient {
       final decoded = jsonDecode(raw) as Map<String, dynamic>;
       if (decoded['type'] == 'auth_nonce') {
         _nonceTimer?.cancel();
+        // 已注册成功或注册进行中：忽略多余 nonce，绝不重复 register。
+        // 只有注册失败后服务器下发的 nonce（重试用）才会被处理，
+        // 因为 error 分支已清掉 _registerInFlight 且状态未 connected。
+        if (_state == SignalingConnectionState.connected ||
+            _registerInFlight) {
+          return;
+        }
         final nonce = decoded['nonce'];
         if (nonce is String && nonce.isNotEmpty) _sendRegister(nonce: nonce);
       } else if (decoded['type'] == 'registered') {
         _registerTimer?.cancel();
+        _registerInFlight = false;
+        _registeredDeviceId = _deviceId;
         _reconnectAttempt = 0;
+        _rateLimited = false;
         _setState(SignalingConnectionState.connected);
         _startHeartbeat(generation);
         DiaryLog.instance.add('信令注册成功 设备=$_deviceId');
       } else if (decoded['type'] == 'error') {
         DiaryLog.instance.add('信令错误 ${decoded['code']} 对方=${decoded['to']}');
+        _registerInFlight = false;
+        if (decoded['code'] == 'rate_limited') {
+          // 被限速：服务器随即断开，走长退避重连；这不是对方离线，
+          // 不向上层误报 peer_offline。
+          _rateLimited = true;
+          _registerTimer?.cancel();
+          return;
+        }
         if (decoded['code'] == 'auth_failed') {
           // 设备号已被别的密钥认领：再重连也是被拒，停下等用户处理，
           // 避免无限重连触发服务器封禁。
@@ -223,7 +255,8 @@ class WebSocketSignaling implements SignalingClient {
           DiaryLog.instance.add('信令注册鉴权失败：设备号已被认领');
           return;
         }
-        if (!_controller.isClosed) {
+        // 只有明确的 peer_offline 才通知上层，其它错误码不误报。
+        if (decoded['code'] == 'peer_offline' && !_controller.isClosed) {
           _controller.add({'kind': 'peer_offline', 'from': decoded['to']});
         }
       } else if (decoded['type'] == 'signal') {
@@ -245,6 +278,8 @@ class WebSocketSignaling implements SignalingClient {
   void _handleDrop(int generation) {
     if (_closed || generation != _generation) return;
     _generation++;
+    _registerInFlight = false;
+    _registeredDeviceId = null;
     _registerTimer?.cancel();
     _nonceTimer?.cancel();
     _stopHeartbeat();
@@ -266,6 +301,12 @@ class WebSocketSignaling implements SignalingClient {
     _reconnectAttempt++;
     var delay = initialReconnectDelay * factor;
     if (delay > maxReconnectDelay) delay = maxReconnectDelay;
+    if (_rateLimited) {
+      // 限速后长退避：至少等满上限间隔再重连，给服务器窗口冷却。
+      _rateLimited = false;
+      delay = maxReconnectDelay;
+      DiaryLog.instance.add('信令被限速，${delay.inSeconds} 秒后重连');
+    }
     _reconnectTimer = Timer(delay, () {
       _reconnectTimer = null;
       unawaited(_attemptConnect());
@@ -291,6 +332,10 @@ class WebSocketSignaling implements SignalingClient {
   }
 
   void _sendRegister({String? nonce}) {
+    // 幂等 guard：同一连接同设备号已注册/注册进行中，不重复发。
+    if (_registerInFlight || _registeredDeviceId == _deviceId) return;
+    if (_channel == null) return;
+    _registerInFlight = true;
     final claim = authClaim;
     final proof = authProof;
     _channel?.sink.add(jsonEncode({

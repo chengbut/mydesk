@@ -15,6 +15,8 @@ class _MiniServer {
   final Map<String, String> claims = {};
   String? lastProof;
   String? issuedNonce;
+  int registerCount = 0;
+  bool nonceAfterRegistered = false;
 
   Future<int> start() async {
     _http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -27,6 +29,7 @@ class _MiniServer {
       socket.listen((raw) {
         final msg = jsonDecode(raw as String) as Map<String, dynamic>;
         if (msg['type'] == 'register') {
+          registerCount++;
           final id = msg['deviceId'] as String;
           final claim = msg['authClaim'] as String?;
           final proof = msg['authProof'] as String?;
@@ -36,9 +39,15 @@ class _MiniServer {
             if (claim != null) claims[id] = claim;
             registeredId = id;
             socket.add(jsonEncode({'type': 'registered', 'deviceId': id}));
+            if (nonceAfterRegistered) {
+              socket.add(jsonEncode({'type': 'auth_nonce', 'nonce': 'extraNonce456'}));
+            }
           } else if (proof != null && proof == sha('$known:$nonce')) {
             registeredId = id;
             socket.add(jsonEncode({'type': 'registered', 'deviceId': id}));
+            if (nonceAfterRegistered) {
+              socket.add(jsonEncode({'type': 'auth_nonce', 'nonce': 'extraNonce456'}));
+            }
           } else {
             socket.add(
               jsonEncode({'type': 'error', 'code': 'auth_failed'}),
@@ -96,6 +105,29 @@ void main() {
     // Give the exchange a moment, then assert never connected.
     await Future<void>.delayed(const Duration(milliseconds: 800));
     expect(signaling.connectionState, SignalingConnectionState.disconnected);
+    await signaling.close();
+    await server.stop();
+  });
+
+  test('nonce after registered does not re-register (0.2.0 loop regression)',
+      () async {
+    final server = _MiniServer()..nonceAfterRegistered = true;
+    final port = await server.start();
+    const claim = 'test-claim-value';
+    final signaling = WebSocketSignaling(
+      'ws://127.0.0.1:$port',
+      authClaim: () => claim,
+      authProof: (nonce) => sha('$claim:$nonce'),
+    );
+    final connected = signaling.connectionStates
+        .firstWhere((s) => s == SignalingConnectionState.connected)
+        .timeout(const Duration(seconds: 5));
+    await signaling.connect('123456789');
+    await connected;
+    // Old client would re-register on the extra nonce and loop forever.
+    await Future<void>.delayed(const Duration(milliseconds: 800));
+    expect(server.registerCount, 1);
+    expect(signaling.connectionState, SignalingConnectionState.connected);
     await signaling.close();
     await server.stop();
   });

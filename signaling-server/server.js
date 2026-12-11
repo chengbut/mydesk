@@ -254,7 +254,9 @@ wss.on('connection', (ws, req) => {
       peers.set(myId, ws);
       console.log('register', myId, [...peers.keys()]);
       sendJson({ type: 'registered', deviceId: myId, v: PROTOCOL_VERSION });
-      sendNonce();
+      // Do NOT send a fresh nonce after success: 0.2.0 clients re-register
+      // on every auth_nonce, looping until rate_limited. Nonces are only
+      // issued on connect and after a failed register (for the retry).
       return;
     }
 
