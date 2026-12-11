@@ -1,10 +1,10 @@
-name: Create release v0.2.8
+name: Create release v0.2.9
 
 on:
   push:
     branches: [main]
     paths:
-      - 'docs/release-notes-v0.2.8.md'
+      - 'docs/release-notes-v0.2.9.md'
       - '.github/workflows/release.yml'
   workflow_dispatch:
 
@@ -17,31 +17,31 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Create or update GitHub Release v0.2.8
+      - name: Create or update GitHub Release v0.2.9
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view v0.2.8 >/dev/null 2>&1; then
-            gh release edit v0.2.8 --title "mydesk v0.2.8" \
-              --notes-file docs/release-notes-v0.2.8.md --latest
+          if gh release view v0.2.9 >/dev/null 2>&1; then
+            gh release edit v0.2.9 --title "mydesk v0.2.9" \
+              --notes-file docs/release-notes-v0.2.9.md --latest
           else
-            gh release create v0.2.8 --title "mydesk v0.2.8" \
-              --notes-file docs/release-notes-v0.2.8.md --latest
+            gh release create v0.2.9 --title "mydesk v0.2.9" \
+              --notes-file docs/release-notes-v0.2.9.md --latest
           fi
-      - name: Attach build artifacts from run 48779916431
+      - name: Attach build artifacts from run 48782870527
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p artifacts && cd artifacts
-          gh run download 48779916431 --repo chengbut/mydesk
+          gh run download 48782870527 --repo chengbut/mydesk
           ls -R
-          if [ -d mydesk-windows ]; then (cd mydesk-windows && zip -r ../mydesk-0.2.8-windows.zip .); fi
-          if [ -f mydesk-android-apk/app-release.apk ]; then cp mydesk-android-apk/app-release.apk mydesk-0.2.8-android.apk; fi
-          if [ -f mydesk-macos-dmg/mydesk-macos.dmg ]; then cp mydesk-macos-dmg/mydesk-macos.dmg mydesk-0.2.8-macos.dmg; fi
-          find . -name '*.ipa' | head -1 | while read f; do cp "$f" mydesk-0.2.8-ios-unsigned.ipa; done
-          for f in mydesk-0.2.8-windows.zip mydesk-0.2.8-android.apk mydesk-0.2.8-macos.dmg mydesk-0.2.8-ios-unsigned.ipa; do
-            if [ -f "$f" ]; then gh release upload v0.2.8 "$f" --repo chengbut/mydesk --clobber; fi
+          if [ -d mydesk-windows ]; then (cd mydesk-windows && zip -r ../mydesk-0.2.9-windows.zip .); fi
+          if [ -f mydesk-android-apk/app-release.apk ]; then cp mydesk-android-apk/app-release.apk mydesk-0.2.9-android.apk; fi
+          if [ -f mydesk-macos-dmg/mydesk-macos.dmg ]; then cp mydesk-macos-dmg/mydesk-macos.dmg mydesk-0.2.9-macos.dmg; fi
+          find . -name '*.ipa' | head -1 | while read f; do cp "$f" mydesk-0.2.9-ios-unsigned.ipa; done
+          for f in mydesk-0.2.9-windows.zip mydesk-0.2.9-android.apk mydesk-0.2.9-macos.dmg mydesk-0.2.9-ios-unsigned.ipa; do
+            if [ -f "$f" ]; then gh release upload v0.2.9 "$f" --repo chengbut/mydesk --clobber; fi
           done
           echo "IPA contents (broadcast extension check):"
-          unzip -l mydesk-0.2.8-ios-unsigned.ipa | grep -i "appex" || (echo "ERROR: no .appex in IPA" && exit 1)
-          gh release view v0.2.8 --repo chengbut/mydesk
+          unzip -l mydesk-0.2.9-ios-unsigned.ipa | grep -i "appex" || (echo "ERROR: no .appex in IPA" && exit 1)
+          gh release view v0.2.9 --repo chengbut/mydesk
