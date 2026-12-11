@@ -23,12 +23,12 @@
       },
       "versions": [
         {
-          "version": "0.2.6",
-          "buildVersion": "12",
-          "date": "2026-12-11T18:25:28+08:00",
-          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.6/mydesk-0.2.6-ios-unsigned.ipa",
-          "size": 13874596,
-          "localizedDescription": "mydesk 0.2.6：直连持续出帧才停中继、冻结快速回中继、帧序号重同步，修画面闪一下就黑。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.6",
+          "version": "0.2.7",
+          "buildVersion": "13",
+          "date": "2026-12-11T19:30:00+08:00",
+          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.7/mydesk-0.2.7-ios-unsigned.ipa",
+          "size": 13875133,
+          "localizedDescription": "mydesk 0.2.7：连接即并行中继保底、直连须真上屏才停中继，修画面不显示。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.7",
           "minOSVersion": "15.0"
         }
       ]
