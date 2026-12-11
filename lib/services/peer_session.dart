@@ -170,6 +170,8 @@ class PeerSession extends ChangeNotifier {
   MediaStream? _localStream;
   RTCRtpSender? _videoSender;
   StreamSubscription<Map<String, dynamic>>? _signalSub;
+  Future<void> _signalQueue = Future<void>.value();
+  Future<MediaStream>? _captureFuture;
   StreamSubscription<SignalingConnectionState>? _signalingStateSub;
 
   String _remoteId = '';
@@ -364,7 +366,16 @@ class PeerSession extends ChangeNotifier {
       }
       _notify();
     });
-    _signalSub = signaling.messages.listen(_onSignal);
+    _signalSub = signaling.messages.listen((msg) {
+      // 信令串行处理：offer 的 teardown await 期间 relay_hello/auth
+      // 并发跑完又被 offer 的 reset 杀掉中继（0.2.7 竞态）。
+      // relay_frame 不排队，避免帧流堵住控制信令。
+      if (msg['kind'] == 'relay_frame') {
+        unawaited(_onSignal(msg));
+      } else {
+        _signalQueue = _signalQueue.then((_) => _onSignal(msg));
+      }
+    });
     // connect 首次失败不抛错：状态进入 reconnecting 后台退避重连，
     // 这里不能再假设返回即已上线。
     await signaling.connect(identity.deviceId);
@@ -1328,7 +1339,7 @@ class PeerSession extends ChangeNotifier {
       }
       qualityPreset = await QualitySettings.load();
       // 中继已在捕获时复用同一路流，不重复采集。
-      _localStream ??= await _captureDisplay();
+      await _ensureLocalStream();
       DiaryLog.instance
           .add('屏幕捕获成功 tracks=${_localStream!.getTracks().length}');
       // 等授权期间已挂断：停掉刚拿到的流，不往已关闭的 pc 上加轨道。
@@ -1338,6 +1349,7 @@ class PeerSession extends ChangeNotifier {
         }
         await _localStream!.dispose();
         _localStream = null;
+        _captureFuture = null;
         return;
       }
       for (final track in _localStream!.getTracks()) {
@@ -1358,6 +1370,18 @@ class PeerSession extends ChangeNotifier {
 
   /// 采集屏幕：桌面多显示器按 [selectedSourceId] 选源；
   /// 开了声音先按带音频采集，平台不支持时自动退回无声，不整场失败。
+  Future<MediaStream> _ensureLocalStream() {
+    if (_localStream != null) return Future.value(_localStream);
+    return _captureFuture ??= _captureDisplay().then((stream) {
+      _localStream = stream;
+      _captureFuture = null;
+      return stream;
+    }, onError: (Object e) {
+      _captureFuture = null;
+      throw e;
+    });
+  }
+
   Future<MediaStream> _captureDisplay() async {
     final constraints = qualityPreset.displayMediaConstraints;
     if (isDesktop) {
@@ -1644,21 +1668,24 @@ class PeerSession extends ChangeNotifier {
         _startRelayFallback(reason: '直连解码中但未确认上屏，并行中继');
         return;
       }
-      // 试用期没过：中继继续跑、UI 继续显示中继帧，直连后台证明
-      // 自己持续出帧。单帧证据停中继正是 0.2.5 闪一下没了的根因。
-      // 停中继还须 renderer 真有尺寸（已上屏），双证据才切换。
-      if ((relayMode || _relayRequested) &&
-          _directProbationPassed &&
-          remoteRenderer.videoWidth > 0) {
+      // 永不 relay_stop：videoWidth>0 只是轨道元数据，证明不了
+      // 上屏；停了中继又回不来正是闪一下黑的根因。中继常开
+      // 保底，UI 在直连证明后优先显示直连帧即可。
+      if (_directProbationPassed && relayMode) {
         relayMode = false;
-        _relayRequested = false;
-        _relayStoppedForDirect = true;
-        if (_remoteId.isNotEmpty) {
-          signaling.send(_remoteId, {'kind': 'relay_stop', 'v': 1});
-        }
-        DiaryLog.instance.add('直连持续出帧5秒 '
-            'delta=${_lastFramesDecoded - _directStreakStartDecoded}，停中继');
+        DiaryLog.instance.add('直连持续出帧5秒，中继转后台保底（不停）');
         _setState(SessionState.connected, '已连接，正在观看（直连）');
+        _notify();
+      }
+      // 直连解码涨但中继零帧：周期重发 hello，不许盲区 return。
+      if (!_relayPictureLive && !_relayAuthFailed) {
+        final lastHello = _lastRelayHelloAt;
+        if (lastHello == null ||
+            DateTime.now().difference(lastHello).inSeconds >= 4) {
+          DiaryLog.instance.add('直连解码中但中继无帧，重发 relay_hello '
+              '中继入站帧=$_relayRxFrames renderer宽=${remoteRenderer.videoWidth}');
+          _sendRelayHello();
+        }
       }
       return;
     }
@@ -1738,6 +1765,14 @@ class PeerSession extends ChangeNotifier {
     }
     _isHost = true;
     _remoteId = from;
+    if (_relayAuthenticated) {
+      // 同对端已鉴权：不换挑战（迟到应答会被误判密码错误闩锁），
+      // 直接回 ok 并重启帧流。
+      signaling.send(from, {'kind': 'relay_auth_result', 'v': 1, 'ok': true});
+      DiaryLog.instance.add('中继 hello（已鉴权）重启帧流 出站帧=$_relayTxFrames');
+      _startRelayCapture();
+      return;
+    }
     _relayChallenge = identity.makeChallenge();
     signaling.send(from, {
       'kind': 'relay_challenge',
@@ -1847,8 +1882,7 @@ class PeerSession extends ChangeNotifier {
     final generation = _relayCaptureGeneration;
     final sw = Stopwatch()..start();
     try {
-      _localStream ??=
-          await _captureDisplay().timeout(const Duration(seconds: 8));
+      await _ensureLocalStream().timeout(const Duration(seconds: 8));
       if (generation != _relayCaptureGeneration) return;
       final tracks =
           _localStream!.getVideoTracks().where((t) => t.enabled).toList();
