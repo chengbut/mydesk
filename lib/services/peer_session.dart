@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Directory, File, Platform;
+import 'dart:io' show Directory, File, Platform, Process;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -18,6 +18,7 @@ import 'quality_settings.dart';
 import 'relay_protocol.dart';
 import 'screen_broadcast.dart';
 import 'signaling.dart';
+import 'trusted_devices.dart';
 
 enum SessionState { idle, connecting, authenticating, connected, failed }
 
@@ -36,7 +37,7 @@ class PeerSession extends ChangeNotifier {
     this.turnUrl = '',
     this.turnUsername = '',
     this.turnCredential = '',
-    this.unattendedAccess = false,
+    this.unattendedAccess = true,
     this.allowControl = true,
     this.allowFiles = true,
     this.audioEnabled = false,
@@ -195,6 +196,9 @@ class PeerSession extends ChangeNotifier {
 
   // wss 中继保底：WebRTC 直连失败/超时自动降级，帧流经信令服务器转发。
   bool relayMode = false;
+
+  /// 仅观看：主控端本地拦截一切输入发送（观看模式）。
+  bool viewOnly = false;
   Uint8List? relayFrame;
   int relayFrameWidth = 0;
   int relayFrameHeight = 0;
@@ -920,7 +924,8 @@ class PeerSession extends ChangeNotifier {
           _authFailures = 0;
           // 连接确认：非无人值守时，被控端弹窗同意了才共享。
           final consent = onConsentRequest;
-          if (!unattendedAccess && consent != null) {
+          final trusted = await TrustedDevices.isTrusted(_remoteId);
+          if (!unattendedAccess && !trusted && consent != null) {
             _setState(SessionState.authenticating, '等待本机确认连接…');
             final accepted = await consent(_remoteId);
             if (!accepted) {
@@ -944,6 +949,7 @@ class PeerSession extends ChangeNotifier {
               break;
             }
           }
+          unawaited(TrustedDevices.trust(_remoteId));
           _sendOn(
             channel,
             RTCDataChannelMessage(
@@ -975,6 +981,9 @@ class PeerSession extends ChangeNotifier {
               endText: '${data['reason'] ?? '密码错误'}',
             );
           }
+          break;
+        case 'power':
+          await _handleControlMessage(data);
           break;
         case 'chat':
           if (_authenticated) {
@@ -1201,7 +1210,22 @@ class PeerSession extends ChangeNotifier {
 
   /// 主控端发送鼠标/键盘事件（坐标为 0~1 归一化）。
   /// 通道未 open 或已关闭时直接丢弃，不抛错（1.7 起 close 后 send 抛错）。
+  /// 远程声音开关：直连时开关远端音频轨；中继无音频轨则无效果。
+  void setRemoteAudioEnabled(bool enabled) {
+    final stream = remoteRenderer.srcObject;
+    if (stream == null) return;
+    for (final track in stream.getAudioTracks()) {
+      track.enabled = enabled;
+    }
+  }
+
+  /// 远程电源操作（重启/关机）：经已鉴权控制通道发送，被控端执行。
+  void sendPowerAction(String action) {
+    _sendControl({'type': 'power', 'action': action});
+  }
+
   void sendInput(Map<String, dynamic> event) {
+    if (viewOnly) return;
     if (_dataChannel?.state == RTCDataChannelState.RTCDataChannelOpen) {
       _sendControl({'type': 'input', 'event': event});
     } else if (relayMode && _remoteId.isNotEmpty) {
@@ -1365,7 +1389,8 @@ class PeerSession extends ChangeNotifier {
     }
     _authFailures = 0;
     final consent = onConsentRequest;
-    if (!unattendedAccess && consent != null && !_authenticated) {
+    final trusted = await TrustedDevices.isTrusted(_remoteId);
+    if (!unattendedAccess && !trusted && consent != null && !_authenticated) {
       _setState(SessionState.authenticating, '等待本机确认连接…');
       final accepted = await consent(_remoteId);
       if (!accepted) {
@@ -1373,6 +1398,7 @@ class PeerSession extends ChangeNotifier {
         return;
       }
     }
+    unawaited(TrustedDevices.trust(_remoteId));
     _relayAuthenticated = true;
     _authenticated = true;
     fileTransfer.enabled = allowFiles && sessionAllowFiles;
@@ -1470,6 +1496,31 @@ class PeerSession extends ChangeNotifier {
       case 'clipboard':
       case 'clipboard_image':
         if (_authenticated) await clipboardSync.handleMessage(data);
+        break;
+      case 'power':
+        // 电源操作：仅已鉴权被控端执行，桌面系统命令真接通。
+        if (_authenticated && _isHost) {
+          final action = '${data['action'] ?? ''}';
+          DiaryLog.instance.add('收到电源操作 $action');
+          try {
+            if (Platform.isWindows) {
+              await Process.run(
+                  'shutdown', [action == 'restart' ? '/r' : '/s', '/t', '5']);
+            } else if (Platform.isMacOS) {
+              await Process.run('osascript', [
+                '-e',
+                action == 'restart'
+                    ? 'tell app "System Events" to restart'
+                    : 'tell app "System Events" to shut down',
+              ]);
+            } else if (Platform.isLinux) {
+              await Process.run(
+                  'systemctl', [action == 'restart' ? 'reboot' : 'poweroff']);
+            }
+          } catch (e) {
+            DiaryLog.instance.add('电源操作失败 $e');
+          }
+        }
         break;
     }
   }

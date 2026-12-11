@@ -21,6 +21,7 @@ import 'services/diary_log.dart';
 import 'services/peer_session.dart';
 import 'services/quality_settings.dart';
 import 'services/signaling.dart';
+import 'services/trusted_devices.dart';
 import 'services/update_check.dart';
 
 void main() async {
@@ -50,6 +51,7 @@ const _deep = Color(0xFF06121F);
 
 class MyDeskApp extends StatelessWidget {
   const MyDeskApp({super.key});
+
 
   @override
   Widget build(BuildContext context) {
@@ -795,8 +797,9 @@ class _HomePageState extends State<HomePage> {
     await _connect();
   }
 
-  Future<void> _connect() async {
+  Future<void> _connect({bool viewOnly = false}) async {
     final session = await _ensureSession();
+    session.viewOnly = viewOnly;
     await session.connectTo(
       _remoteIdController.text.trim(),
       _remotePasswordController.text,
@@ -818,6 +821,276 @@ class _HomePageState extends State<HomePage> {
       MaterialPageRoute(builder: (_) => RemotePage(session: session)),
     );
   }
+
+
+  /// 参考 App 设备页：返回圆钮+在线徽标+设备名，桌面预览大卡片，
+  /// 卡片下四宫格（文件传输/观看模式/聊天/更多，均真接通）。
+  Widget _buildDevicePreviewCard(_SavedDevice device) {
+    final online = _presence[device.id] == true;
+    Widget gridItem(IconData icon, String label, VoidCallback onTap) {
+      return Expanded(
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, color: Colors.white, size: 26),
+                const SizedBox(height: 6),
+                Text(
+                  label,
+                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return _GlassCard(
+      radius: 24,
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 44,
+                height: 44,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.white.withValues(alpha: 0.14),
+                ),
+                child: IconButton(
+                  icon: const Icon(
+                    Icons.arrow_back_ios_new_rounded,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                  onPressed: () async {
+                    final s = await _ensureSession();
+                    s.queryPresence(device.id);
+                  },
+                ),
+              ),
+              const SizedBox(width: 12),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: online ? Colors.greenAccent : Colors.grey,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      online ? '在线' : '状态未知',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  device.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
+                onPressed: () => _renameDevice(device),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          InkWell(
+            onTap: () => _connectSaved(device),
+            borderRadius: BorderRadius.circular(20),
+            child: Container(
+              height: 190,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xFF1B6FA8), Color(0xFF0B3D5C)],
+                ),
+              ),
+              child: const Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.desktop_windows_rounded,
+                      color: Colors.white70,
+                      size: 44,
+                    ),
+                    SizedBox(height: 10),
+                    Text(
+                      '进入桌面 >',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 18,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Row(
+            children: [
+              gridItem(
+                Icons.folder_copy_rounded,
+                '文件传输',
+                () => _connectSaved(device),
+              ),
+              gridItem(
+                Icons.play_circle_outline_rounded,
+                '观看模式',
+                () async {
+                  _remoteIdController.text = device.id;
+                  _remotePasswordController.text = device.password;
+                  await _connect(viewOnly: true);
+                },
+              ),
+              gridItem(
+                Icons.chat_bubble_outline_rounded,
+                '聊天',
+                () => _connectSaved(device),
+              ),
+              gridItem(
+                Icons.apps_rounded,
+                '更多',
+                () => _showHomeMoreTools(device),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showHomeMoreTools(_SavedDevice device) {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C2422),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheetContext) {
+        Widget row(IconData icon, String label, VoidCallback onTap) {
+          return InkWell(
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+              child: Row(
+                children: [
+                  Icon(icon, color: Colors.white70, size: 24),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: const TextStyle(color: Colors.white, fontSize: 16),
+                    ),
+                  ),
+                  const Icon(
+                    Icons.chevron_right_rounded,
+                    color: Colors.white38,
+                  ),
+                ],
+              ),
+            ),
+          );
+        }
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  '更多工具',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Column(
+                    children: [
+                      row(Icons.folder_copy_rounded, '文件传输', () {
+                        Navigator.pop(sheetContext);
+                        _connectSaved(device);
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      row(Icons.play_circle_outline_rounded, '观看模式', () {
+                        Navigator.pop(sheetContext);
+                        _remoteIdController.text = device.id;
+                        _remotePasswordController.text = device.password;
+                        _connect(viewOnly: true);
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      row(Icons.keyboard_rounded, '键盘', () {
+                        Navigator.pop(sheetContext);
+                        _connectSaved(device);
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      row(Icons.restart_alt_rounded, '重启（连接后操作）', () {
+                        Navigator.pop(sheetContext);
+                        _connectSaved(device);
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      row(Icons.power_settings_new_rounded, '关机（连接后操作）',
+                          () {
+                        Navigator.pop(sheetContext);
+                        _connectSaved(device);
+                      }),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
 
   @override
   Widget build(BuildContext context) {
@@ -1058,6 +1331,10 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
+                        if (_savedDevices.isNotEmpty) ...[
+                          SizedBox(height: cardGap),
+                          _buildDevicePreviewCard(_savedDevices.first),
+                        ],
                         SizedBox(height: cardGap),
                         _GlassCard(
                           child: Column(
@@ -1198,11 +1475,62 @@ class _HomePageState extends State<HomePage> {
                               if (_settings != null) ...[
                                 const Divider(color: Colors.white24),
                                 _SettingSwitch(
-                                  label: '无人值守（密码对了直接连入，不再弹窗确认）',
+                                  label: '无人值守（默认开：密码对了直接连入，不再弹窗确认）',
                                   value: _settings!.unattended,
                                   onChanged: (v) async {
                                     _settings!.unattended = v;
                                     await _saveSettings();
+                                  },
+                                ),
+                                FutureBuilder<List<String>>(
+                                  future: TrustedDevices.load(),
+                                  builder: (context, snapshot) {
+                                    final trusted = snapshot.data ?? const <String>[];
+                                    if (trusted.isEmpty) {
+                                      return const Padding(
+                                        padding: EdgeInsets.symmetric(vertical: 8),
+                                        child: Text(
+                                          '信任设备：暂无（连上一次后自动记住，以后免同意）',
+                                          style: TextStyle(color: Colors.white60),
+                                        ),
+                                      );
+                                    }
+                                    return Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        const Padding(
+                                          padding:
+                                              EdgeInsets.symmetric(vertical: 8),
+                                          child: Text(
+                                            '信任设备（免同意，仍校验密码）',
+                                            style:
+                                                TextStyle(color: Colors.white),
+                                          ),
+                                        ),
+                                        for (final id in trusted)
+                                          Row(
+                                            children: [
+                                              Expanded(
+                                                child: Text(
+                                                  id,
+                                                  style: const TextStyle(
+                                                    color: Colors.white70,
+                                                  ),
+                                                ),
+                                              ),
+                                              TextButton(
+                                                onPressed: () async {
+                                                  await TrustedDevices.remove(
+                                                      id);
+                                                  if (mounted) setState(() {});
+                                                },
+                                                child: const Text('移除'),
+                                              ),
+                                            ],
+                                          ),
+                                      ],
+                                    );
                                   },
                                 ),
                                 _SettingSwitch(
@@ -1676,6 +2004,9 @@ class _RemotePageState extends State<RemotePage> {
 
   /// 伪全屏：隐藏顶/底工具栏只剩画面。
   bool _barsHidden = false;
+  bool _showMouseButtons = true;
+  bool _landscape = false;
+  bool _audioOn = true;
 
   int _activePointers = 0;
   double _twoFingerAccum = 0;
@@ -1851,31 +2182,605 @@ class _RemotePageState extends State<RemotePage> {
   Widget build(BuildContext context) {
     // 流式布局（0.2.4）：顶栏/画面/底栏各占其位，不再 Stack 全屏叠加，
     // 控件不会顶到状态栏/灵动岛、不会被截断，横竖屏都完整可触。
+    final size = MediaQuery.sizeOf(context);
+    final landscape = size.width > size.height;
+    final showBar = _keyboardPanelOrBar(context);
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: Column(
           children: [
             _buildTopBar(context),
-            Expanded(child: _buildVideoArea(context)),
-            if (_showKeyboard)
-              _buildKeyboardPanel(context)
-            else if (!_barsHidden)
-              _buildBottomBar(context)
-            else
-              Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: Opacity(
-                  opacity: 0.7,
-                  child: _GlassButton(
-                    label: '显示底栏',
-                    icon: Icons.fullscreen_exit_rounded,
-                    onPressed: () => setState(() => _barsHidden = false),
+            Expanded(
+              child: landscape && !_showKeyboard && !_barsHidden
+                  ? Row(
+                      children: [
+                        Expanded(child: _buildVideoArea(context)),
+                        _buildSideBar(context),
+                      ],
+                    )
+                  : Column(
+                      children: [
+                        Expanded(child: _buildVideoArea(context)),
+                        if (showBar != null) showBar,
+                      ],
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+
+  // ---- 参考 App 布局：底部四项工具栏 / 操作面板 / 更多菜单 ----
+
+  Widget _mouseCircleButton(String button) {
+    return InkWell(
+      onTap: () => _sendMouseButton(button),
+      customBorder: const CircleBorder(),
+      child: Container(
+        width: 72,
+        height: 72,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: Colors.white.withValues(alpha: 0.16),
+        ),
+        child: Icon(
+          Icons.mouse_rounded,
+          color: Colors.white70,
+          size: 32,
+          semanticLabel: button == 'left' ? '左键' : '右键',
+        ),
+      ),
+    );
+  }
+
+  Widget _toolbarItem(IconData icon, String label, VoidCallback onTap) {
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: Colors.white70, size: 24),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: const TextStyle(color: Colors.white70, fontSize: 12),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _bigActionButton(
+    IconData icon,
+    String label,
+    VoidCallback onTap, {
+    bool active = false,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 12),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(20),
+        child: Container(
+          width: 92,
+          height: 92,
+          decoration: BoxDecoration(
+            color: active
+                ? const Color(0xFF2F7BFF)
+                : Colors.white.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(20),
+          ),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, color: Colors.white, size: 28),
+              const SizedBox(height: 8),
+              Text(
+                label,
+                style: const TextStyle(color: Colors.white, fontSize: 14),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sheetSwitchRow(
+    String label,
+    bool value,
+    ValueChanged<bool> onChanged,
+  ) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(color: Colors.white, fontSize: 16),
+            ),
+          ),
+          Switch(
+            value: value,
+            activeThumbColor: const Color(0xFF2F7BFF),
+            onChanged: onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _confirmPower(String action, String label) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('确认$label对方电脑？'),
+        content: const Text('操作将在对方电脑上真实执行，连接会断开。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(label),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) session.sendPowerAction(action);
+  }
+
+  void _showOperationSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C2422),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheetState) {
+            void refresh(VoidCallback fn) {
+              setState(fn);
+              setSheetState(() {});
+            }
+
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            _bigActionButton(
+                              Icons.logout_rounded,
+                              '退出远控',
+                              () async {
+                                final navigator = Navigator.of(context);
+                                Navigator.pop(sheetContext);
+                                await session.hangUp();
+                                navigator.pop();
+                              },
+                            ),
+                            _bigActionButton(
+                              Icons.screen_rotation_rounded,
+                              '旋转屏幕',
+                              () {
+                                refresh(() => _landscape = !_landscape);
+                                SystemChrome.setPreferredOrientations(
+                                  _landscape
+                                      ? [
+                                          DeviceOrientation.landscapeLeft,
+                                          DeviceOrientation.landscapeRight,
+                                        ]
+                                      : [DeviceOrientation.portraitUp],
+                                );
+                              },
+                              active: _landscape,
+                            ),
+                            _bigActionButton(
+                              _audioOn
+                                  ? Icons.volume_up_rounded
+                                  : Icons.volume_off_rounded,
+                              '声音',
+                              () {
+                                refresh(() => _audioOn = !_audioOn);
+                                session.setRemoteAudioEnabled(_audioOn);
+                              },
+                              active: _audioOn,
+                            ),
+                            _bigActionButton(
+                              Icons.visibility_rounded,
+                              '仅观看',
+                              () => refresh(
+                                () => session.viewOnly = !session.viewOnly,
+                              ),
+                              active: session.viewOnly,
+                            ),
+                            _bigActionButton(
+                              Icons.zoom_in_rounded,
+                              '缩放',
+                              () => refresh(() => _zoomMode = !_zoomMode),
+                              active: _zoomMode,
+                            ),
+                            _bigActionButton(
+                              Icons.fullscreen_rounded,
+                              '全屏窗口',
+                              () {
+                                Navigator.pop(sheetContext);
+                                setState(() => _barsHidden = true);
+                              },
+                            ),
+                            _bigActionButton(
+                              Icons.attach_file_rounded,
+                              '文件传输',
+                              () {
+                                Navigator.pop(sheetContext);
+                                _sendFile();
+                              },
+                            ),
+                            _bigActionButton(
+                              Icons.chat_bubble_outline_rounded,
+                              '聊天',
+                              () {
+                                Navigator.pop(sheetContext);
+                                setState(() => _showChat = true);
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      const Text(
+                        '操作',
+                        style: TextStyle(color: Colors.white54, fontSize: 14),
+                      ),
+                      const SizedBox(height: 8),
+                      _sheetSwitchRow(
+                        '启用按键映射（物理键盘透传）',
+                        _keyboardCapture,
+                        (v) {
+                          refresh(() => _keyboardCapture = v);
+                          if (v) _videoFocus.requestFocus();
+                        },
+                      ),
+                      Container(
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                        child: Column(
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: _segmentButton(
+                                    '屏幕触控',
+                                    !_touchpadMode,
+                                    () => refresh(
+                                      () => _touchpadMode = false,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: _segmentButton(
+                                    '鼠标指针',
+                                    _touchpadMode,
+                                    () => refresh(
+                                      () => _touchpadMode = true,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Row(
+                              children: [
+                                const Expanded(
+                                  child: Text(
+                                    '显示鼠标按键',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 16,
+                                    ),
+                                  ),
+                                ),
+                                Switch(
+                                  value: _showMouseButtons,
+                                  activeThumbColor: const Color(0xFF2F7BFF),
+                                  onChanged: (v) => refresh(
+                                    () => _showMouseButtons = v,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _moreMenuCard(sheetContext),
+                    ],
                   ),
                 ),
               ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _segmentButton(String label, bool selected, VoidCallback onTap) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 14),
+        decoration: BoxDecoration(
+          color: selected
+              ? const Color(0xFF2F7BFF)
+              : Colors.white.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          label,
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: Colors.white, fontSize: 16),
+        ),
+      ),
+    );
+  }
+
+  Widget _menuRow(
+    IconData icon,
+    String label,
+    VoidCallback onTap, {
+    Color? color,
+  }) {
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+        child: Row(
+          children: [
+            Icon(icon, color: color ?? Colors.white70, size: 24),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                label,
+                style: TextStyle(color: color ?? Colors.white, fontSize: 16),
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded, color: Colors.white38),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _moreMenuCard(BuildContext sheetContext) {
+    void close() => Navigator.pop(sheetContext);
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Column(
+        children: [
+          _menuRow(Icons.monitor_rounded, '屏幕（缩放/全屏）', () {
+            close();
+            setState(() => _zoomMode = !_zoomMode);
+          }),
+          const Divider(color: Colors.white12, height: 1),
+          _menuRow(Icons.usb_rounded, '外设（文件/聊天）', () {
+            close();
+            _sendFile();
+          }),
+          const Divider(color: Colors.white12, height: 1),
+          _menuRow(
+            Icons.shield_rounded,
+            '安全（仅观看）',
+            () {
+              close();
+              setState(() => session.viewOnly = !session.viewOnly);
+            },
+            color: Colors.orangeAccent,
+          ),
+          const Divider(color: Colors.white12, height: 1),
+          _menuRow(Icons.build_rounded, '工具（键盘）', () {
+            close();
+            setState(() => _showKeyboard = true);
+          }),
+          const Divider(color: Colors.white12, height: 1),
+          _menuRow(Icons.apps_rounded, '更多工具', () {
+            close();
+            _showMoreTools();
+          }),
+          const Divider(color: Colors.white12, height: 1),
+          _menuRow(Icons.bolt_rounded, '系统快捷操作', () {
+            close();
+            _showShortcutSheet();
+          }),
+        ],
+      ),
+    );
+  }
+
+  void _showMoreTools() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C2422),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  '更多工具',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Container(
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Column(
+                    children: [
+                      _menuRow(Icons.folder_copy_rounded, '文件传输', () {
+                        Navigator.pop(sheetContext);
+                        _sendFile();
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      _menuRow(Icons.play_circle_outline_rounded, '观看模式', () {
+                        Navigator.pop(sheetContext);
+                        setState(() => session.viewOnly = true);
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      _menuRow(Icons.keyboard_rounded, '键盘', () {
+                        Navigator.pop(sheetContext);
+                        setState(() => _showKeyboard = true);
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      _menuRow(Icons.restart_alt_rounded, '重启', () {
+                        Navigator.pop(sheetContext);
+                        _confirmPower('restart', '重启');
+                      }),
+                      const Divider(color: Colors.white12, height: 1),
+                      _menuRow(Icons.power_settings_new_rounded, '关机', () {
+                        Navigator.pop(sheetContext);
+                        _confirmPower('shutdown', '关机');
+                      }),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showShortcutSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C2422),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+      builder: (sheetContext) {
+        Widget item(String label, VoidCallback fn) {
+          return _menuRow(Icons.bolt_rounded, label, () {
+            Navigator.pop(sheetContext);
+            fn();
+          });
+        }
+
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+            child: Container(
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  item('显示桌面 Win+D', () => _sendCombo('d', ['meta'])),
+                  const Divider(color: Colors.white12, height: 1),
+                  item('展开所有窗口 Win+Tab', () => _sendCombo('Tab', ['meta'])),
+                  const Divider(color: Colors.white12, height: 1),
+                  item('切换窗口 Alt+Tab', () => _sendCombo('Tab', ['alt'])),
+                  const Divider(color: Colors.white12, height: 1),
+                  item(
+                    'Ctrl+Alt+Del',
+                    () => _sendCombo('Delete', ['ctrl', 'alt']),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget? _keyboardPanelOrBar(BuildContext context) {
+    if (_showKeyboard) return _buildKeyboardPanel(context);
+    if (!_barsHidden) return _buildBottomBar(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Opacity(
+        opacity: 0.7,
+        child: _GlassButton(
+          label: '显示工具栏',
+          icon: Icons.fullscreen_exit_rounded,
+          onPressed: () => setState(() => _barsHidden = false),
+        ),
+      ),
+    );
+  }
+
+  /// 横屏右侧竖排工具栏（操作/键盘/显示桌面/展开所有窗口）。
+  Widget _buildSideBar(BuildContext context) {
+    return Container(
+      width: 84,
+      color: Colors.black,
+      padding: const EdgeInsets.symmetric(vertical: 8),
+      child: Column(
+        children: [
+          _toolbarItem(Icons.tune_rounded, '操作', _showOperationSheet),
+          _toolbarItem(
+            Icons.keyboard_rounded,
+            '键盘',
+            () => setState(() => _showKeyboard = true),
+          ),
+          _toolbarItem(
+            Icons.desktop_windows_rounded,
+            '显示桌面',
+            () => _sendCombo('d', ['meta']),
+          ),
+          _toolbarItem(
+            Icons.grid_view_rounded,
+            '展开所有窗口',
+            () => _sendCombo('Tab', ['meta']),
+          ),
+        ],
       ),
     );
   }
@@ -2212,6 +3117,53 @@ class _RemotePageState extends State<RemotePage> {
             );
           },
         ),
+        if (_touchpadMode && _showMouseButtons && !session.viewOnly) ...[
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 18,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                _mouseCircleButton('left'),
+                const SizedBox(width: 48),
+                _mouseCircleButton('right'),
+              ],
+            ),
+          ),
+          Positioned(
+            right: 10,
+            bottom: 90,
+            child: Container(
+              width: 44,
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(22),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: const Icon(
+                      Icons.keyboard_arrow_up_rounded,
+                      color: Color(0xFF2F7BFF),
+                    ),
+                    onPressed: () => _sendWheel(3),
+                  ),
+                  const Icon(Icons.circle, color: Color(0xFF2F7BFF), size: 10),
+                  IconButton(
+                    icon: const Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      color: Color(0xFF2F7BFF),
+                    ),
+                    onPressed: () => _sendWheel(-3),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
         if (_showChat)
           Positioned(
             right: 12,
@@ -2299,60 +3251,33 @@ class _RemotePageState extends State<RemotePage> {
   }
 
   Widget _buildBottomBar(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-      child: _GlassCard(
-        radius: 24,
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-        child: Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          alignment: WrapAlignment.center,
-          children: [
-            _GlassButton(
-              label: '左键',
-              icon: Icons.mouse_rounded,
-              onPressed: () => _sendMouseButton('left'),
-            ),
-            _GlassButton(
-              label: '右键',
-              icon: Icons.mouse_outlined,
-              onPressed: () => _sendMouseButton('right'),
-            ),
-            _GlassButton(
-              label: '滚轮上',
-              icon: Icons.keyboard_arrow_up_rounded,
-              onPressed: () => _sendWheel(3),
-            ),
-            _GlassButton(
-              label: '滚轮下',
-              icon: Icons.keyboard_arrow_down_rounded,
-              onPressed: () => _sendWheel(-3),
-            ),
-            _GlassButton(
-              label: '键盘',
-              icon: Icons.keyboard_rounded,
-              primary: true,
-              onPressed: () => setState(() => _showKeyboard = true),
-            ),
-            _GlassButton(
-              label: _zoomMode ? '退出缩放' : '缩放',
-              icon: Icons.zoom_in_rounded,
-              onPressed: () => setState(() => _zoomMode = !_zoomMode),
-            ),
-            _GlassButton(
-              label: _touchpadMode ? '触控板开' : '触控板',
-              icon: Icons.touch_app_rounded,
-              onPressed: () =>
-                  setState(() => _touchpadMode = !_touchpadMode),
-            ),
-            _GlassButton(
-              label: '隐藏底栏',
-              icon: Icons.fullscreen_rounded,
-              onPressed: () => setState(() => _barsHidden = true),
-            ),
-          ],
-        ),
+    // 参考 App 底部固定四项工具栏：图标+文字，等宽分布。
+    return Container(
+      color: Colors.black,
+      padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
+      child: Row(
+        children: [
+          _toolbarItem(
+            Icons.grid_view_rounded,
+            '展开所有窗口',
+            () => _sendCombo('Tab', ['meta']),
+          ),
+          _toolbarItem(
+            Icons.desktop_windows_rounded,
+            '显示桌面',
+            () => _sendCombo('d', ['meta']),
+          ),
+          _toolbarItem(
+            Icons.keyboard_rounded,
+            '键盘',
+            () => setState(() => _showKeyboard = true),
+          ),
+          _toolbarItem(
+            Icons.tune_rounded,
+            '操作',
+            _showOperationSheet,
+          ),
+        ],
       ),
     );
   }

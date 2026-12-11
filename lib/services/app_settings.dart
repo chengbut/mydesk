@@ -64,7 +64,7 @@ class AppSettings {
   static const _kTurnUrl = 'settings_turn_url';
   static const _kTurnUser = 'settings_turn_username';
   static const _kTurnCred = 'settings_turn_credential';
-  static const _kUnattended = 'settings_unattended';
+  static const _kUnattended = 'settings_unattended_v2';
   static const _kAllowControl = 'settings_allow_control';
   static const _kAllowClipboard = 'settings_allow_clipboard';
   static const _kAllowFiles = 'settings_allow_files';
@@ -93,7 +93,7 @@ class AppSettings {
       turnUrl: prefs.getString(_kTurnUrl) ?? '',
       turnUsername: prefs.getString(_kTurnUser) ?? '',
       turnCredential: prefs.getString(_kTurnCred) ?? '',
-      unattended: prefs.getBool(_kUnattended) ?? false,
+      unattended: prefs.getBool(_kUnattended) ?? true,
       allowControl: prefs.getBool(_kAllowControl) ?? true,
       allowClipboard: prefs.getBool(_kAllowClipboard) ?? true,
       allowFiles: prefs.getBool(_kAllowFiles) ?? true,
