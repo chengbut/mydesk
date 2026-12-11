@@ -22,7 +22,18 @@ generation:
   5. adds an ATS exception + local-network usage string to
      Runner/Info.plist (plaintext ws:// signaling to LAN/Tailscale IPs)
 
-Idempotent: re-running changes nothing. Every patch is computed and
+The extension target gets literal version/signing build settings
+(parsed from pubspec.yaml, manual signing with no team/identity):
+it has no base xcconfig, so $(FLUTTER_BUILD_NAME) /
+$(FLUTTER_BUILD_NUMBER) would expand to empty strings there, and
+Xcode rejects an embedded app extension whose
+CFBundleShortVersionString / CFBundleVersion do not match the host
+app's. Automatic signing without a development team likewise fails
+the unsigned CI build even with CODE_SIGNING_ALLOWED=NO.
+
+Idempotent: re-running changes nothing (an injection made by an
+older version of this script is upgraded in place to the literal
+version / manual-signing settings). Every patch is computed and
 validated in memory before anything is written; if any expected file
 or anchor is missing the script exits 1 and writes nothing.
 """
@@ -389,25 +400,69 @@ def patch_pbxproj_handler(content):
 # ---------------------------------------------------------------------------
 
 
-def _ext_config(config_id, name, deployment_target, swift_version, team):
+def parse_pubspec_version(path=None):
+    """(version, build_number) literals from pubspec.yaml.
+
+    `version: 0.2.2+8` -> ("0.2.2", "8"). The extension target has
+    no base xcconfig, so it cannot see the FLUTTER_BUILD_NAME /
+    FLUTTER_BUILD_NUMBER that flutter writes into
+    ios/Flutter/Generated.xcconfig for Runner; referencing them
+    there expands to "" and Xcode then fails the build because an
+    embedded extension's CFBundleShortVersionString /
+    CFBundleVersion must match the host app's. Literal values parsed
+    here keep the two in lockstep. Anything missing or not a plain
+    dotted-numeric version falls back to ("1.0", "1") rather than
+    emitting a value Xcode would reject.
+    """
+    pubspec = Path(path) if path is not None else ROOT / "pubspec.yaml"
+    try:
+        text = pubspec.read_text(encoding="utf-8")
+    except OSError:
+        return "1.0", "1"
+    match = re.search(
+        r"(?m)^version:[ \t]*[\"']?([^\"'\s#]+)[\"']?[ \t]*(?:#.*)?$", text
+    )
+    if not match:
+        return "1.0", "1"
+    version, plus, build = match.group(1).partition("+")
+    # CFBundleShortVersionString: 1-3 dot-separated integers.
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+){0,2}", version):
+        return "1.0", "1"
+    if not plus or not re.fullmatch(r"[0-9]+(\.[0-9]+)*", build):
+        build = "1"
+    return version, build
+
+
+def _ext_config(
+    config_id, name, deployment_target, swift_version, version, build_number
+):
     settings = [
         ("APPLICATION_EXTENSION_API_ONLY", "YES"),
         ("CLANG_ENABLE_MODULES", "YES"),
+        # Keep the entitlements file wired up: a signed build (and
+        # SideStore's re-signing, which reads the App Group claim)
+        # needs it to grant group.com.mydesk.mydesk. With manual
+        # signing + no identity/team + CODE_SIGNING_ALLOWED=NO below
+        # it does not make the unsigned CI build demand a
+        # provisioning profile, unlike Automatic signing, which
+        # errors with "requires a development team" even when
+        # signing is disabled on the xcodebuild command line.
         (
             "CODE_SIGN_ENTITLEMENTS",
             f"{EXT_NAME}/{EXT_NAME}.entitlements",
         ),
-        # CI builds unsigned (xcodebuild CODE_SIGNING_ALLOWED=NO); keep
-        # the extension consistent so it never blocks that build. A
-        # signed build overrides this on the command line / in Xcode.
+        ("CODE_SIGN_IDENTITY", '""'),
         ("CODE_SIGNING_ALLOWED", "NO"),
         ("CODE_SIGNING_REQUIRED", "NO"),
-        ("CODE_SIGN_STYLE", "Automatic"),
-        ("CURRENT_PROJECT_VERSION", '"$(FLUTTER_BUILD_NUMBER)"'),
-    ]
-    if team:
-        settings.append(("DEVELOPMENT_TEAM", team))
-    settings += [
+        ("CODE_SIGN_STYLE", "Manual"),
+        ("CURRENT_PROJECT_VERSION", build_number),
+        ("DEVELOPMENT_TEAM", '""'),
+        # The extension Info.plist references $(FLUTTER_BUILD_NAME) /
+        # $(FLUTTER_BUILD_NUMBER); define them as literals here (the
+        # target has no base xcconfig to inherit them from) so the
+        # processed Info.plist carries the host app's version.
+        ("FLUTTER_BUILD_NAME", version),
+        ("FLUTTER_BUILD_NUMBER", build_number),
         ("GENERATE_INFOPLIST_FILE", "NO"),
         ("INFOPLIST_FILE", f"{EXT_NAME}/Info.plist"),
         ("IPHONEOS_DEPLOYMENT_TARGET", deployment_target),
@@ -417,8 +472,12 @@ def _ext_config(config_id, name, deployment_target, swift_version, team):
             '\t\t\t\t\t"@executable_path/Frameworks",\n'
             '\t\t\t\t\t"@executable_path/../../Frameworks",\n\t\t\t\t)',
         ),
-        ("MARKETING_VERSION", '"$(FLUTTER_BUILD_NAME)"'),
+        ("MARKETING_VERSION", version),
         ("PRODUCT_BUNDLE_IDENTIFIER", EXT_BUNDLE_ID),
+        # Explicit so the Info.plist principal class
+        # $(PRODUCT_MODULE_NAME).SampleHandler cannot drift if
+        # PRODUCT_NAME ever changes.
+        ("PRODUCT_MODULE_NAME", EXT_NAME),
         ("PRODUCT_NAME", '"$(TARGET_NAME)"'),
         ("SKIP_INSTALL", "YES"),
     ]
@@ -445,7 +504,7 @@ def _ext_config(config_id, name, deployment_target, swift_version, team):
     )
 
 
-def _verify_extension(content):
+def _verify_extension(content, version=None, build_number=None):
     ids = EXT_IDS
     markers = [
         f"{ids['target']} /* {EXT_NAME} */",
@@ -457,7 +516,45 @@ def _verify_extension(content):
         f"PRODUCT_BUNDLE_IDENTIFIER = {EXT_BUNDLE_ID};",
         f"INFOPLIST_FILE = {EXT_NAME}/Info.plist;",
     ]
-    for marker in markers:
+    if version is not None:
+        # Strict form, checked after a fresh injection or an
+        # in-place upgrade of an older one: literal version matching
+        # pubspec.yaml and unsigned-safe manual signing, in all
+        # three configurations, with no $(FLUTTER_*) reference left
+        # to expand to "" (the extension has no base xcconfig).
+        markers += [
+            "CODE_SIGN_STYLE = Manual;",
+            'CODE_SIGN_IDENTITY = "";',
+            'DEVELOPMENT_TEAM = "";',
+            f"MARKETING_VERSION = {version};",
+            f"CURRENT_PROJECT_VERSION = {build_number};",
+            f"FLUTTER_BUILD_NAME = {version};",
+            f"FLUTTER_BUILD_NUMBER = {build_number};",
+        ]
+        for key in ("config_debug", "config_release", "config_profile"):
+            _s, _e, block = _find_object(
+                content, EXT_IDS[key], "extension XCBuildConfiguration"
+            )
+            for marker in markers[8:]:
+                if marker not in block:
+                    fail(
+                        "project.pbxproj extension configurations are "
+                        f"missing {marker!r} in some configuration; "
+                        "refusing to guess at a partial injection "
+                        "(regenerate ios/ with flutter create)"
+                    )
+            # Scoped to the extension blocks: Runner legitimately
+            # references $(FLUTTER_BUILD_*) via its base xcconfig.
+            if "$(FLUTTER_BUILD_NAME)" in block or (
+                "$(FLUTTER_BUILD_NUMBER)" in block
+            ):
+                fail(
+                    "project.pbxproj still references "
+                    "$(FLUTTER_BUILD_*) for the extension, which has "
+                    "no base xcconfig and would expand it to an "
+                    "empty version"
+                )
+    for marker in markers[:8]:
         if marker not in content:
             fail(
                 "project.pbxproj contains the extension IDs but is "
@@ -466,11 +563,63 @@ def _verify_extension(content):
             )
 
 
+def _upgrade_ext_configs(content, version, build_number):
+    """Bring an older injection's configurations up to date in place.
+
+    Older runs wrote $(FLUTTER_BUILD_*) version references and
+    Automatic signing (possibly with a copied DEVELOPMENT_TEAM),
+    which fail the unsigned xcodebuild. Rewrite just the three
+    extension XCBuildConfiguration objects; everything else,
+    including Runner's own settings, is left untouched. A no-op on
+    a current injection, so re-running stays idempotent and a
+    pubspec version bump propagates.
+    """
+    wanted = [
+        ("CODE_SIGN_IDENTITY", '""'),
+        ("CODE_SIGNING_ALLOWED", "NO"),
+        ("CODE_SIGNING_REQUIRED", "NO"),
+        ("CODE_SIGN_STYLE", "Manual"),
+        ("CURRENT_PROJECT_VERSION", build_number),
+        ("DEVELOPMENT_TEAM", '""'),
+        ("FLUTTER_BUILD_NAME", version),
+        ("FLUTTER_BUILD_NUMBER", build_number),
+        ("MARKETING_VERSION", version),
+        ("PRODUCT_MODULE_NAME", EXT_NAME),
+    ]
+    for key in ("config_debug", "config_release", "config_profile"):
+        config_id = EXT_IDS[key]
+        start, end, block = _find_object(
+            content, config_id, "extension XCBuildConfiguration"
+        )
+        for setting, value in wanted:
+            pattern = re.compile(
+                rf"(?m)^(\t\t\t\t{re.escape(setting)}) = [^;\n]*;$"
+            )
+            if pattern.search(block):
+                block = pattern.sub(rf"\g<1> = {value};", block, count=1)
+            else:
+                close = "\n\t\t\t};\n"
+                if close not in block:
+                    fail(
+                        "unexpected extension XCBuildConfiguration "
+                        "layout in project.pbxproj"
+                    )
+                block = block.replace(
+                    close, f"\n\t\t\t\t{setting} = {value};{close}", 1
+                )
+        content = content[:start] + block + content[end:]
+    return content
+
+
 def patch_pbxproj_extension(content):
     ids = EXT_IDS
+    version, build_number = parse_pubspec_version()
     present = [key for key, oid in ids.items() if oid in content]
     if len(present) == len(ids):
         _verify_extension(content)
+        content = _upgrade_ext_configs(content, version, build_number)
+        _verify_extension(content, version, build_number)
+        _check_balanced(content)
         return content
     if present:
         fail(
@@ -497,23 +646,28 @@ def patch_pbxproj_extension(content):
     _find_object(content, main_group_id, "main group")
     _find_object(content, products_group_id, "Products group")
 
+    # Copy the host app's deployment target: Xcode rejects an
+    # embedded extension whose target is higher than its host's.
+    # The fallback is deliberately low (12.0, the first release
+    # with broadcast upload extensions; SampleHandler uses no
+    # newer API) so an unparseable host value can never leave the
+    # extension above the host.
     deployment_target = _runner_build_setting(
         content, runner_block, project_block, "IPHONEOS_DEPLOYMENT_TARGET"
     )
     if not deployment_target or not re.fullmatch(
         r"[0-9]+(\.[0-9]+)?", deployment_target
     ):
-        deployment_target = "13.0"
+        deployment_target = "12.0"
     swift_version = _runner_build_setting(
         content, runner_block, project_block, "SWIFT_VERSION"
     )
     if not swift_version or not re.fullmatch(r"[0-9]+(\.[0-9]+)?", swift_version):
         swift_version = "5.0"
-    team = _runner_build_setting(
-        content, runner_block, project_block, "DEVELOPMENT_TEAM"
-    )
-    if team and not re.fullmatch(r"[A-Za-z0-9]+", team):
-        team = None
+    # DEVELOPMENT_TEAM is deliberately not copied from Runner: the
+    # extension configurations pin manual signing with an empty
+    # team/identity so the unsigned CI build cannot trip over
+    # automatic-signing team checks (see _ext_config).
 
     # -- PBXBuildFile: SampleHandler in Sources, ReplayKit in
     #    Frameworks, appex in Embed App Extensions.
@@ -683,21 +837,28 @@ def patch_pbxproj_extension(content):
         content,
         "XCBuildConfiguration",
         _ext_config(
-            ids["config_debug"], "Debug", deployment_target, swift_version, team
+            ids["config_debug"],
+            "Debug",
+            deployment_target,
+            swift_version,
+            version,
+            build_number,
         )
         + _ext_config(
             ids["config_release"],
             "Release",
             deployment_target,
             swift_version,
-            team,
+            version,
+            build_number,
         )
         + _ext_config(
             ids["config_profile"],
             "Profile",
             deployment_target,
             swift_version,
-            team,
+            version,
+            build_number,
         ),
     )
     content = _insert_into_section(
@@ -761,7 +922,7 @@ def patch_pbxproj_extension(content):
     )
     content = _insert_target_attributes(content, project_id, ids["target"])
 
-    _verify_extension(content)
+    _verify_extension(content, version, build_number)
     _check_balanced(content)
     return content
 
