@@ -37,7 +37,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.2';
+const kAppVersion = '0.2.3';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -2023,6 +2023,54 @@ class _RemotePageState extends State<RemotePage> {
               },
             ),
           ),
+          AnimatedBuilder(
+            animation: session,
+            builder: (_, __) {
+              final noVideo = session.remoteRenderer.videoWidth == 0;
+              if (session.state == SessionState.connected && !noVideo) {
+                return const SizedBox.shrink();
+              }
+              return Positioned.fill(
+                child: ColoredBox(
+                  color: Colors.black54,
+                  child: SafeArea(
+                    child: Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (session.state != SessionState.failed)
+                              const CircularProgressIndicator(),
+                            const SizedBox(height: 16),
+                            Text(
+                              session.state == SessionState.failed
+                                  ? session.statusText
+                                  : '正在连接… ${session.statusText}',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 16,
+                              ),
+                            ),
+                            const SizedBox(height: 16),
+                            _GlassButton(
+                              label: '断开返回',
+                              icon: Icons.call_end_rounded,
+                              onPressed: () async {
+                                await session.hangUp();
+                                if (context.mounted) Navigator.pop(context);
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
           SafeArea(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
@@ -2199,10 +2247,16 @@ class _RemotePageState extends State<RemotePage> {
               right: 16,
               bottom: 16,
               child: SafeArea(
-                child: _GlassCard(
-                  radius: 24,
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
+                top: true,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * 0.55,
+                  ),
+                  child: _GlassCard(
+                    radius: 24,
+                    padding: const EdgeInsets.all(14),
+                    child: SingleChildScrollView(
+                      child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
@@ -2323,7 +2377,9 @@ class _RemotePageState extends State<RemotePage> {
                           fontSize: 12,
                         ),
                       ),
-                    ],
+                      ],
+                      ),
+                    ),
                   ),
                 ),
               ),

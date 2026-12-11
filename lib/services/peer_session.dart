@@ -211,12 +211,16 @@ class PeerSession extends ChangeNotifier {
       };
 
   Map<String, dynamic> get _iceServers => {
+        'bundlePolicy': 'max-bundle',
+        'iceCandidatePoolSize': 10,
         'iceServers': [
           {
             'urls': [
+              'stun:stun.miwifi.com:3478',
+              'stun:stun.qq.com:3478',
+              'stun:stun.cloudflare.com:3478',
               'stun:stun.l.google.com:19302',
               'stun:stun1.l.google.com:19302',
-              'stun:stun.cloudflare.com:3478',
             ],
           },
           // TURN 支持逗号分隔多个地址（turn:/turns: 混排）。
@@ -299,6 +303,9 @@ class PeerSession extends ChangeNotifier {
   Future<RTCPeerConnection> _createPeer() async {
     final pc = await createPeerConnection(_iceServers);
     pc.onIceCandidate = (candidate) {
+      final c = candidate.candidate ?? '';
+      final type = RegExp(r'typ (\w+)').firstMatch(c)?.group(1) ?? '?';
+      DiaryLog.instance.add('本地ICE候选 typ=$type');
       signaling.send(_remoteId, {
         'kind': 'ice',
         'v': 1,
@@ -310,6 +317,16 @@ class PeerSession extends ChangeNotifier {
         remoteRenderer.srcObject = event.streams.first;
         _setState(SessionState.connected, '已连接，正在观看');
       }
+    };
+    pc.onIceConnectionState = (s) {
+      DiaryLog.instance.add('ICE状态 $s');
+      if (s == RTCIceConnectionState.RTCIceConnectionStateChecking &&
+          state != SessionState.connected) {
+        _setState(SessionState.connecting, '正在打通 P2P 通道…');
+      }
+    };
+    pc.onIceGatheringState = (s) {
+      DiaryLog.instance.add('ICE收集 $s');
     };
     pc.onConnectionState = (s) {
       if (s == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
@@ -593,6 +610,10 @@ class PeerSession extends ChangeNotifier {
           break;
         case 'ice':
           final c = msg['candidate'] as Map<String, dynamic>;
+          final candStr = '${c['candidate'] ?? ''}';
+          final rtype =
+              RegExp(r'typ (\w+)').firstMatch(candStr)?.group(1) ?? '?';
+          DiaryLog.instance.add('远端ICE候选 typ=$rtype');
           final candidate = RTCIceCandidate(
             c['candidate'] as String?,
             c['sdpMid'] as String?,
@@ -941,6 +962,7 @@ class PeerSession extends ChangeNotifier {
       }
       qualityPreset = await QualitySettings.load();
       _localStream = await _captureDisplay();
+      DiaryLog.instance.add('屏幕捕获成功 tracks=${_localStream!.getTracks().length}');
       // 等授权期间已挂断：停掉刚拿到的流，不往已关闭的 pc 上加轨道。
       if (_pc != pc) {
         for (final track in _localStream!.getTracks()) {
@@ -970,12 +992,25 @@ class PeerSession extends ChangeNotifier {
   /// 开了声音先按带音频采集，平台不支持时自动退回无声，不整场失败。
   Future<MediaStream> _captureDisplay() async {
     final constraints = qualityPreset.displayMediaConstraints;
-    if (isDesktop && selectedSourceId.isNotEmpty) {
-      final video = Map<String, dynamic>.from(
-        constraints['video'] as Map,
-      );
-      video['deviceId'] = selectedSourceId;
-      constraints['video'] = video;
+    if (isDesktop) {
+      // 未选源时自动选第一块屏幕，并用插件要求的 deviceId.exact 格式；
+      // 之前不带 deviceId 时 Windows 捕获可能拿到黑帧。
+      var sourceId = selectedSourceId;
+      if (sourceId.isEmpty) {
+        final screens = await listScreens();
+        if (screens.isNotEmpty) sourceId = screens.first.id;
+      }
+      if (sourceId.isNotEmpty) {
+        final video = Map<String, dynamic>.from(
+          constraints['video'] as Map,
+        );
+        video['deviceId'] = {'exact': sourceId};
+        video['mandatory'] = {
+          'frameRate': qualityPreset.frameRate.toDouble(),
+        };
+        constraints['video'] = video;
+        DiaryLog.instance.add('屏幕捕获源 $sourceId');
+      }
     }
     if (audioEnabled) {
       final withAudio = Map<String, dynamic>.from(constraints);
