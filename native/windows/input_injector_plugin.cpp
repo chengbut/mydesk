@@ -440,6 +440,83 @@ bool InjectEvent(const EncodableMap& event) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Native screen capture (GDI)
+//
+// 2026-12-11 真机：Windows 被控走 flutter_webrtc getDisplayMedia /
+// captureFrame 时进程原生崩溃（ucrtbase 0xc0000409），中继帧流一帧
+// 都发不出。GDI BitBlt 抓主屏绕开 WebRTC 采集，返回缩放后的 BGRA
+// 原始像素，Dart 侧 isolate 编 JPEG。主屏与输入注入的绝对坐标
+// 映射一致（无 VIRTUALDESK）。
+// ---------------------------------------------------------------------------
+
+bool CaptureScreen(int max_width, EncodableMap* out, std::string* error) {
+  HDC screen_dc = ::GetDC(nullptr);
+  if (screen_dc == nullptr) {
+    *error = "GetDC failed";
+    return false;
+  }
+  const int src_w = ::GetSystemMetrics(SM_CXSCREEN);
+  const int src_h = ::GetSystemMetrics(SM_CYSCREEN);
+  if (src_w <= 0 || src_h <= 0) {
+    ::ReleaseDC(nullptr, screen_dc);
+    *error = "bad screen size";
+    return false;
+  }
+  int dst_w = src_w;
+  int dst_h = src_h;
+  if (max_width > 0 && src_w > max_width) {
+    dst_w = max_width;
+    dst_h = static_cast<int>(
+        std::lround(static_cast<double>(src_h) * max_width / src_w));
+    if (dst_h < 1) dst_h = 1;
+  }
+  HDC mem_dc = ::CreateCompatibleDC(screen_dc);
+  HBITMAP bitmap = mem_dc == nullptr
+                       ? nullptr
+                       : ::CreateCompatibleBitmap(screen_dc, dst_w, dst_h);
+  if (mem_dc == nullptr || bitmap == nullptr) {
+    if (bitmap != nullptr) ::DeleteObject(bitmap);
+    if (mem_dc != nullptr) ::DeleteDC(mem_dc);
+    ::ReleaseDC(nullptr, screen_dc);
+    *error = "CreateCompatibleBitmap failed";
+    return false;
+  }
+  HGDIOBJ old = ::SelectObject(mem_dc, bitmap);
+  ::SetStretchBltMode(mem_dc, HALFTONE);
+  ::SetBrushOrgEx(mem_dc, 0, 0, nullptr);
+  const BOOL blt_ok = ::StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 0,
+                                   0, src_w, src_h, SRCCOPY | CAPTUREBLT);
+  std::vector<uint8_t> pixels;
+  bool ok = false;
+  if (blt_ok) {
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = dst_w;
+    info.bmiHeader.biHeight = -dst_h;  // top-down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    pixels.resize(static_cast<size_t>(dst_w) * dst_h * 4);
+    const int lines = ::GetDIBits(mem_dc, bitmap, 0, static_cast<UINT>(dst_h),
+                                  pixels.data(), &info, DIB_RGB_COLORS);
+    ok = lines == dst_h;
+    if (!ok) *error = "GetDIBits failed";
+  } else {
+    *error = "StretchBlt failed, GetLastError=" +
+             std::to_string(::GetLastError());
+  }
+  ::SelectObject(mem_dc, old);
+  ::DeleteObject(bitmap);
+  ::DeleteDC(mem_dc);
+  ::ReleaseDC(nullptr, screen_dc);
+  if (!ok) return false;
+  (*out)[EncodableValue("width")] = EncodableValue(dst_w);
+  (*out)[EncodableValue("height")] = EncodableValue(dst_h);
+  (*out)[EncodableValue("bgra")] = EncodableValue(std::move(pixels));
+  return true;
+}
+
 std::unique_ptr<flutter::MethodChannel<EncodableValue>> g_channel;
 
 }  // namespace
@@ -454,6 +531,29 @@ void RegisterInputInjectorPlugin(flutter::BinaryMessenger* messenger) {
   g_channel->SetMethodCallHandler(
       [](const flutter::MethodCall<EncodableValue>& call,
          std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
+        if (call.method_name() == "captureScreen") {
+          int max_width = 1280;
+          const EncodableValue* arguments = call.arguments();
+          const EncodableMap* args =
+              arguments == nullptr
+                  ? nullptr
+                  : std::get_if<EncodableMap>(arguments);
+          double requested = 0;
+          if (args != nullptr && GetDouble(*args, "maxWidth", &requested) &&
+              requested > 0) {
+            max_width = static_cast<int>(requested);
+          }
+          if (max_width < 320) max_width = 320;
+          if (max_width > 1920) max_width = 1920;
+          EncodableMap frame;
+          std::string error;
+          if (CaptureScreen(max_width, &frame, &error)) {
+            result->Success(EncodableValue(std::move(frame)));
+          } else {
+            result->Error("capture_failed", error);
+          }
+          return;
+        }
         if (call.method_name() != "inject") {
           result->NotImplemented();
           return;

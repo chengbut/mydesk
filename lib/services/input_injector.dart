@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
@@ -67,4 +68,31 @@ class InputInjector {
   }
 
   static String encode(Map<String, dynamic> event) => jsonEncode(event);
+}
+
+/// Windows 原生抓屏（GDI BitBlt，经同一 `mydesk/input` 通道方法
+/// `captureScreen`）。2026-12-11 真机：Windows 被控走 flutter_webrtc
+/// getDisplayMedia/captureFrame 时进程原生崩溃（事件日志 ucrtbase
+/// 0xc0000409，peers 掉 0），中继一帧都发不出。原生抓屏绕开 WebRTC
+/// 采集，画面保底不再被直连采集拖死。
+class NativeScreenCapture {
+  static const _channel = MethodChannel('mydesk/input');
+
+  /// 抓主屏一帧，宽不超过 [maxWidth]，返回 BGRA 原始像素。
+  /// 原生未接入/失败时抛错，调用方记日志并告知主控端，不静默黑屏。
+  static Future<({int width, int height, Uint8List bgra})> capture(
+      int maxWidth) async {
+    final result = await _channel.invokeMapMethod<String, dynamic>(
+        'captureScreen', {'maxWidth': maxWidth});
+    if (result == null) {
+      throw StateError('原生抓屏无返回');
+    }
+    final width = result['width'] as int? ?? 0;
+    final height = result['height'] as int? ?? 0;
+    final bgra = result['bgra'] as Uint8List?;
+    if (width <= 0 || height <= 0 || bgra == null || bgra.isEmpty) {
+      throw StateError('原生抓屏返回空帧 ${width}x$height');
+    }
+    return (width: width, height: height, bgra: bgra);
+  }
 }

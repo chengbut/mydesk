@@ -41,6 +41,29 @@ Map<String, Object?> encodeRelayJpegIsolate((Uint8List, int, int) args) {
     final magic = raw.take(8).map((b) => b.toRadixString(16).padLeft(2, '0')).join(' ');
     return {'error': '无法解码抓帧 字节=${raw.length} 魔数=$magic'};
   }
+  return _encodeRelayImage(decoded, targetWidth, startQuality);
+}
+
+/// Windows 原生 GDI 抓屏的 BGRA 原始像素编码（isolate 内执行）。
+Map<String, Object?> encodeRelayBgraIsolate(
+    (Uint8List, int, int, int, int) args) {
+  final (bgra, width, height, targetWidth, startQuality) = args;
+  if (bgra.length < width * height * 4) {
+    return {'error': 'BGRA 帧字节不足 ${bgra.length} < ${width * height * 4}'};
+  }
+  final image = img.Image.fromBytes(
+    width: width,
+    height: height,
+    bytes: bgra.buffer,
+    bytesOffset: bgra.offsetInBytes,
+    order: img.ChannelOrder.bgra,
+    numChannels: 4,
+  );
+  return _encodeRelayImage(image, targetWidth, startQuality);
+}
+
+Map<String, Object?> _encodeRelayImage(
+    img.Image decoded, int targetWidth, int startQuality) {
   for (final width in relayDownscaleWidths(targetWidth)) {
     final candidate = decoded.width > width
         ? img.copyResize(decoded,
@@ -1377,6 +1400,16 @@ class PeerSession extends ChangeNotifier {
   Future<void> _startSharing() async {
     final pc = _pc;
     if (pc == null) return;
+    // Windows 被控不再走 WebRTC 采集：2026-12-11 真机 0.2.7/0.2.8
+    // 连接后进程原生崩溃消失（ucrtbase 0xc0000409、peers 掉 0），
+    // 直连采集把中继保底一起拖死、手机一帧都收不到。Windows 改
+    // 原生 GDI 抓屏 + 中继帧流（输入/聊天/剪贴板走 relay 通道），
+    // 画面第一优先；直连视频待采集崩溃定位后再恢复。
+    if (!kIsWeb && Platform.isWindows) {
+      DiaryLog.instance.add('Windows 被控：原生抓屏中继模式，跳过 WebRTC 采集防崩溃');
+      _setState(SessionState.connected, '已连接，原生抓屏中继共享中');
+      return;
+    }
     try {
       // iOS 必须先由用户在系统广播面板里启动 ReplayKit 广播扩展，
       // getDisplayMedia 才有可能拿到画面；选择器都拉不起来就明示失败，
@@ -1792,6 +1825,18 @@ class PeerSession extends ChangeNotifier {
       _startRelayFallback(reason: _authenticated ? '已鉴权但无画面' : '直连无画面');
       return;
     }
+    // 手机端可见诊断：无帧超过 12 秒把断点写进状态栏，
+    // 不让用户对着黑屏猜（鉴权过了没、入站几帧、直连解码多少）。
+    if (elapsedMs > 12000 && _relayRxFrames == 0) {
+      final diag = '中继无帧：鉴权=${_authenticated ? '已通过' : '未通过'} '
+          '入站帧=0 直连解码=$_lastFramesDecoded '
+          '（被控端可能已离线/崩溃）';
+      if (statusText != diag) {
+        _setState(
+            _authenticated ? SessionState.connected : SessionState.connecting,
+            diag);
+      }
+    }
     // 已请求中继但仍无帧：周期重发 hello（旧版只发一次，
     // hello/挑战/首帧任一环节丢了就永远黑屏）。
     final lastHello = _lastRelayHelloAt;
@@ -1961,6 +2006,17 @@ class PeerSession extends ChangeNotifier {
     if (_relayCaptureFailures == 1 || _relayCaptureFailures % 10 == 0) {
       DiaryLog.instance.add('中继抓帧失败（第$_relayCaptureFailures次）：$reason');
     }
+    // 首错直接告知主控端：手机上能看见断点，不再对着黑屏猜。
+    if (_relayCaptureFailures == 1 && _remoteId.isNotEmpty) {
+      signaling.send(_remoteId, {
+        'kind': 'relay_control',
+        'v': 1,
+        'message': {
+          'type': 'host_notice',
+          'message': '被控端抓屏失败：$reason',
+        },
+      });
+    }
   }
 
   Future<void> _captureRelayFrame() async {
@@ -1970,28 +2026,38 @@ class PeerSession extends ChangeNotifier {
     final generation = _relayCaptureGeneration;
     final sw = Stopwatch()..start();
     try {
-      await _ensureLocalStream().timeout(const Duration(seconds: 8));
-      if (generation != _relayCaptureGeneration) return;
-      final tracks =
-          _localStream!.getVideoTracks().where((t) => t.enabled).toList();
-      if (tracks.isEmpty) {
-        _logCaptureFailure('无可用视频轨 tracks=${_localStream!.getTracks().length}');
-        return;
+      final Map<String, Object?> result;
+      if (!kIsWeb && Platform.isWindows) {
+        // Windows 原生 GDI 抓屏，完全不碰 WebRTC 采集（真机崩溃源）。
+        final shot = await NativeScreenCapture.capture(_relayWidth)
+            .timeout(const Duration(seconds: 5));
+        if (generation != _relayCaptureGeneration) return;
+        result = await compute(encodeRelayBgraIsolate,
+            (shot.bgra, shot.width, shot.height, _relayWidth, _relayQuality));
+      } else {
+        await _ensureLocalStream().timeout(const Duration(seconds: 8));
+        if (generation != _relayCaptureGeneration) return;
+        final tracks =
+            _localStream!.getVideoTracks().where((t) => t.enabled).toList();
+        if (tracks.isEmpty) {
+          _logCaptureFailure('无可用视频轨 tracks=${_localStream!.getTracks().length}');
+          return;
+        }
+        final buffer =
+            await tracks.first.captureFrame().timeout(const Duration(seconds: 5));
+        if (generation != _relayCaptureGeneration) {
+          DiaryLog.instance.add('中继抓帧迟到作废 gen=$generation');
+          return;
+        }
+        final raw = buffer.asUint8List();
+        if (raw.isEmpty) {
+          _logCaptureFailure('captureFrame 返回空缓冲');
+          return;
+        }
+        // 编解码进 isolate：不堵 UI/输入/心跳（CrossDesk 硬编思路）。
+        result = await compute(
+            encodeRelayJpegIsolate, (raw, _relayWidth, _relayQuality));
       }
-      final buffer =
-          await tracks.first.captureFrame().timeout(const Duration(seconds: 5));
-      if (generation != _relayCaptureGeneration) {
-        DiaryLog.instance.add('中继抓帧迟到作废 gen=$generation');
-        return;
-      }
-      final raw = buffer.asUint8List();
-      if (raw.isEmpty) {
-        _logCaptureFailure('captureFrame 返回空缓冲');
-        return;
-      }
-      // 编解码进 isolate：不堵 UI/输入/心跳（CrossDesk 硬编思路）。
-      final result = await compute(
-          encodeRelayJpegIsolate, (raw, _relayWidth, _relayQuality));
       if (generation != _relayCaptureGeneration) return;
       if (result['error'] != null) {
         _logCaptureFailure('${result['error']}');
