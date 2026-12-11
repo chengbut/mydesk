@@ -611,6 +611,50 @@ def _upgrade_ext_configs(content, version, build_number):
     return content
 
 
+def _place_embed_phase(content, runner_id):
+    """Put Embed App Extensions right after Runner's Resources phase.
+
+    It must not sit at the end of Runner's buildPhases: Flutter's
+    template ends with the "Embed Frameworks" copy phase and the
+    "Thin Binary" run-script phase, whose declared inputs/outputs
+    cover the whole .app bundle (PlugIns included). An embed copy
+    phase after them makes Xcode report "Cycle inside Runner":
+    PlugIns/<ext>.appex -> Thin Binary script -> embed copy ->
+    PlugIns/<ext>.appex. Xcode's own template likewise places
+    Embed App Extensions before Embed Frameworks / script phases.
+    Only the standard PBXCopyFilesBuildPhase is used; there is no
+    custom script phase.
+    """
+    embed_id = EXT_IDS["embed_phase"]
+    entry = f"{embed_id} /* Embed App Extensions */"
+    start, _end, block = _find_object(content, runner_id, "Runner target")
+    match = re.search(r"(?m)^([ \t]*)buildPhases = \(\n", block)
+    if not match:
+        fail("anchor not found in project.pbxproj: Runner buildPhases")
+    open_idx = match.end() - 2
+    close_idx = _match_delim(block, open_idx, "(", ")")
+    lines = block[open_idx:close_idx].splitlines(keepends=True)
+    # Drop any existing embed entry; it is re-inserted below.
+    lines = [line for line in lines if embed_id not in line]
+    indent = match.group(1) + "\t"
+    insert_at = None
+    for i, line in enumerate(lines):
+        if "/* Resources */" in line:
+            insert_at = i + 1
+            break
+    if insert_at is None:
+        # Fall back to before the first copy/script phase, else end.
+        for i, line in enumerate(lines):
+            if "/* Embed Frameworks */" in line or "ShellScript" in line:
+                insert_at = i
+                break
+    if insert_at is None:
+        insert_at = len(lines)
+    lines.insert(insert_at, f"{indent}{entry},\n")
+    new_block = block[:open_idx] + "".join(lines) + block[close_idx:]
+    return content[:start] + new_block + content[start + len(block):]
+
+
 def patch_pbxproj_extension(content):
     ids = EXT_IDS
     version, build_number = parse_pubspec_version()
@@ -618,6 +662,10 @@ def patch_pbxproj_extension(content):
     if len(present) == len(ids):
         _verify_extension(content)
         content = _upgrade_ext_configs(content, version, build_number)
+        runner_id, _runner_block = _find_object_by_isa(
+            content, "PBXNativeTarget", name="Runner"
+        )
+        content = _place_embed_phase(content, runner_id)
         _verify_extension(content, version, build_number)
         _check_balanced(content)
         return content
@@ -896,14 +944,7 @@ def patch_pbxproj_extension(content):
         f"{ids['appex_ref']} /* {EXT_NAME}.appex */",
         "Products group",
     )
-    content = _insert_into_object_list(
-        content,
-        runner_id,
-        "buildPhases",
-        ids["embed_phase"],
-        f"{ids['embed_phase']} /* Embed App Extensions */",
-        "Runner target",
-    )
+    content = _place_embed_phase(content, runner_id)
     content = _insert_into_object_list(
         content,
         runner_id,
