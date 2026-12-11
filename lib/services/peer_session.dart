@@ -192,7 +192,6 @@ class PeerSession extends ChangeNotifier {
   // 断线恢复：ICE disconnected 宽限计时器 + 整场自动重连只试一次。
   Timer? _iceGraceTimer;
   Timer? _statsTimer;
-  bool _autoReconnectTried = false;
 
   // wss 中继保底：WebRTC 直连失败/超时自动降级，帧流经信令服务器转发。
   bool relayMode = false;
@@ -381,7 +380,6 @@ class PeerSession extends ChangeNotifier {
         });
       } else if (s == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         _iceGraceTimer?.cancel();
-        _autoReconnectTried = false;
         if (state == SessionState.connected) {
           _setState(
               SessionState.connected, _isHost ? '已连接，正在共享屏幕' : '已连接，正在观看');
