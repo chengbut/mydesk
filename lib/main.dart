@@ -38,7 +38,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.4';
+const kAppVersion = '0.2.5';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -1325,7 +1325,7 @@ class _HomePageState extends State<HomePage> {
                                       await Clipboard.setData(
                                         ClipboardData(text: identity.deviceId),
                                       );
-                                      if (mounted) {
+                                      if (context.mounted) {
                                         _toast(context, '设备号已复制');
                                       }
                                     },
@@ -1390,7 +1390,7 @@ class _HomePageState extends State<HomePage> {
                                     for (final d in _savedDevices) {
                                       s.queryPresence(d.id);
                                     }
-                                    if (mounted) {
+                                    if (context.mounted) {
                                       _toast(
                                         context,
                                         _savedDevices.isEmpty
@@ -1744,7 +1744,7 @@ class _HomePageState extends State<HomePage> {
                                   icon: Icons.save_outlined,
                                   onPressed: () async {
                                     await _saveSettings();
-                                    if (mounted) {
+                                    if (context.mounted) {
                                       _toast(context,
                                           '已保存，重启 App 后按新服务器连接');
                                     }
