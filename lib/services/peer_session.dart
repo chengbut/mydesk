@@ -51,6 +51,12 @@ Map<String, Object?> encodeRelayBgraIsolate(
   if (bgra.length < width * height * 4) {
     return {'error': 'BGRA 帧字节不足 ${bgra.length} < ${width * height * 4}'};
   }
+  // 防御：GDI 抓帧 alpha 恒 0，image 包四通道编码会乘黑成纯黑帧
+  // （2026-12-12 真机黑屏根因）。原生层已置 255，这里再兜一层，
+  // 任何来源的 BGRA 都不许带透明黑进 JPEG。
+  for (var i = 3; i < width * height * 4; i += 4) {
+    bgra[i] = 255;
+  }
   final image = img.Image.fromBytes(
     width: width,
     height: height,
@@ -59,7 +65,16 @@ Map<String, Object?> encodeRelayBgraIsolate(
     order: img.ChannelOrder.bgra,
     numChannels: 4,
   );
-  return _encodeRelayImage(image, targetWidth, startQuality);
+  final result = _encodeRelayImage(image, targetWidth, startQuality);
+  // 抽样平均亮度随帧回传：黑帧问题靠它一眼定性，不再猜。
+  var sum = 0;
+  var count = 0;
+  for (var i = 0; i < width * height * 4; i += 4 * 64) {
+    sum += bgra[i] + bgra[i + 1] + bgra[i + 2];
+    count++;
+  }
+  result['meanRgb'] = count == 0 ? 0 : sum ~/ count;
+  return result;
 }
 
 Map<String, Object?> _encodeRelayImage(
@@ -2123,7 +2138,8 @@ class PeerSession extends ChangeNotifier {
       if (_relayTxFrames == 1) {
         DiaryLog.instance.add('中继首帧发出 seq=$_relayTxSeq '
             '${imageWidth}x$imageHeight ${jpeg.length}字节 '
-            '质=$usedQuality 耗时=${sw.elapsedMilliseconds}ms');
+            '质=$usedQuality 耗时=${sw.elapsedMilliseconds}ms '
+            '平均RGB=${result['meanRgb'] ?? -1}');
       } else if (_relayTxFrames % 10 == 0) {
         DiaryLog.instance.add('中继出站帧=$_relayTxFrames '
             '字节=$_relayTxBytes seq=$_relayTxSeq '

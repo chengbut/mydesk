@@ -511,6 +511,12 @@ bool CaptureScreen(int max_width, EncodableMap* out, std::string* error) {
   ::DeleteDC(mem_dc);
   ::ReleaseDC(nullptr, screen_dc);
   if (!ok) return false;
+  // GDI 32bpp BI_RGB 的 alpha 字节恒为 0。Dart 侧 image 包按
+  // BGRA 四通道编码 JPEG 时会把 alpha=0 当全透明乘黑，帧流
+  // 8fps 在发、手机全黑（2026-12-12 真机：1600x900 帧恒定
+  // 23411 字节 = 纯黑 JPEG 大小，台式机屏幕本身不黑）。
+  // 这里把 alpha 全部置 255，帧才是真画面。
+  for (size_t i = 3; i < pixels.size(); i += 4) pixels[i] = 255;
   (*out)[EncodableValue("width")] = EncodableValue(dst_w);
   (*out)[EncodableValue("height")] = EncodableValue(dst_h);
   (*out)[EncodableValue("bgra")] = EncodableValue(std::move(pixels));
