@@ -29,6 +29,15 @@
       },
       "versions": [
         {
+          "version": "0.2.15",
+          "buildVersion": "21",
+          "date": "2026-12-12T07:30:40Z",
+          "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.15/mydesk-0.2.15-ios-unsigned.ipa",
+          "size": 13895851,
+          "localizedDescription": "0.2.15: relay JPEG 3-channel fix (no more black frames)",
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "0.2.14",
           "buildVersion": "20",
           "date": "2026-12-12T06:42:00Z",
@@ -75,11 +84,11 @@
         }
       ],
       "beta": false,
-      "version": "0.2.14",
-      "versionDate": "2026-12-12",
+      "version": "0.2.15",
+      "versionDate": "2026-12-12T07:30:40Z",
       "versionDescription": "mydesk 0.2.14：画面保底与稳定性修复。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.14",
-      "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.14/mydesk-0.2.14-ios-unsigned.ipa",
-      "size": 13893802,
+      "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.15/mydesk-0.2.15-ios-unsigned.ipa",
+      "size": 13895851,
       "tintColor": "#0A84FF",
       "screenshotURLs": []
     }
