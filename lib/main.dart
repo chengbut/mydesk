@@ -38,7 +38,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.16';
+const kAppVersion = '0.2.17';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -2180,29 +2180,42 @@ class _RelayFrameView extends StatefulWidget {
 class _RelayFrameViewState extends State<_RelayFrameView> {
   ui.Image? _image;
   Object? _error;
-  int _decodeSeq = 0;
+  bool _decoding = false;
+  Uint8List? _pending;
+  bool _loggedFirst = false;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_decode(widget.bytes));
+    _requestDecode(widget.bytes);
   }
 
   @override
   void didUpdateWidget(_RelayFrameView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.bytes, widget.bytes)) {
-      unawaited(_decode(widget.bytes));
+      _requestDecode(widget.bytes);
     }
   }
 
+  // 2026-12-12 真机：帧约3fps到达，旧逻辑每帧 ++seq 作废上一帧
+  // 解码；解码只要慢于帧间隔，首帧永远被作废、_image 恒空全黑。
+  // 改为单飞解码：忙时只保留最新一帧，当前帧解完必上屏再解最新。
+  void _requestDecode(Uint8List bytes) {
+    if (_decoding) {
+      _pending = bytes;
+      return;
+    }
+    unawaited(_decode(bytes));
+  }
+
   Future<void> _decode(Uint8List bytes) async {
-    final seq = ++_decodeSeq;
+    _decoding = true;
     try {
       final codec = await ui.instantiateImageCodec(bytes);
       final frame = await codec.getNextFrame();
       codec.dispose();
-      if (!mounted || seq != _decodeSeq) {
+      if (!mounted) {
         frame.image.dispose();
         return;
       }
@@ -2212,15 +2225,27 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
         _error = null;
       });
       old?.dispose();
+      if (!_loggedFirst) {
+        _loggedFirst = true;
+        DiaryLog.instance.add('中继帧首帧解码上屏 '
+            '${frame.image.width}x${frame.image.height} ${bytes.length}字节');
+      }
     } catch (e) {
-      if (!mounted || seq != _decodeSeq) return;
-      setState(() => _error = e);
+      if (mounted) setState(() => _error = e);
+      DiaryLog.instance.add('中继帧解码失败 $e ${bytes.length}字节');
+    } finally {
+      _decoding = false;
+      final pending = _pending;
+      _pending = null;
+      if (mounted && pending != null && !identical(pending, bytes)) {
+        unawaited(_decode(pending));
+      }
     }
   }
 
   @override
   void dispose() {
-    _decodeSeq++;
+    _pending = null;
     _image?.dispose();
     super.dispose();
   }
@@ -2239,7 +2264,12 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
     }
     final image = _image;
     if (image == null) {
-      return const SizedBox.expand();
+      return Center(
+        child: Text(
+          '帧已到达，解码中… ${widget.bytes.length}字节',
+          style: const TextStyle(color: Colors.white),
+        ),
+      );
     }
     return RawImage(
       image: image,

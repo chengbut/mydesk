@@ -926,7 +926,7 @@ class PeerSession extends ChangeNotifier {
           await _flushIce();
           break;
         case 'relay_hello':
-          await _onRelayHello(from);
+          await _onRelayHello(from, msg['appVersion'] as String? ?? '未知');
           break;
         case 'relay_challenge':
           if (!_isHost && from == _remoteId) {
@@ -1891,7 +1891,11 @@ class PeerSession extends ChangeNotifier {
   void _sendRelayHello() {
     _relayRequested = true;
     _lastRelayHelloAt = DateTime.now();
-    signaling.send(_remoteId, {'kind': 'relay_hello', 'v': 1});
+    signaling.send(_remoteId, {
+      'kind': 'relay_hello',
+      'v': 1,
+      'appVersion': DiaryLog.instance.appVersion,
+    });
   }
 
   void _startRelayFallback({required String reason}) {
@@ -1911,7 +1915,8 @@ class PeerSession extends ChangeNotifier {
     _startPictureWatchdog();
   }
 
-  Future<void> _onRelayHello(String from) async {
+  Future<void> _onRelayHello(String from, String peerVersion) async {
+    DiaryLog.instance.add('收到 relay_hello from=$from 对端版本=$peerVersion');
     // 会话已被别的设备占用时拒绝，不抢现有会话。
     if (_remoteId.isNotEmpty && from != _remoteId && _authenticated) {
       signaling.send(from, {
