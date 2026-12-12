@@ -1,7 +1,8 @@
 import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io' show File, Platform;
-import 'dart:ui' show ImageFilter;
+import 'dart:typed_data' show Uint8List;
+import 'dart:ui' as ui show Image, ImageFilter, instantiateImageCodec;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -38,7 +39,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.15';
+const kAppVersion = '0.2.16';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -226,7 +227,7 @@ class _GlassCard extends StatelessWidget {
       child: ClipRRect(
         borderRadius: borderRadius,
         child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+          filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
           child: Container(
             padding: padding,
             decoration: BoxDecoration(
@@ -2162,6 +2163,94 @@ class _DeviceRow extends StatelessWidget {
   }
 }
 
+/// 中继帧显示：字节直接解码成 ui.Image 用 RawImage 上屏。
+/// 不走 Image.memory（图片缓存+cacheWidth 缩放解码在真机上
+/// 帧到却全黑），解码失败把错误摆到画面上，不静默黑屏。
+class _RelayFrameView extends StatefulWidget {
+  const _RelayFrameView(this.bytes,
+      {required this.width, required this.height});
+
+  final Uint8List bytes;
+  final double width;
+  final double height;
+
+  @override
+  State<_RelayFrameView> createState() => _RelayFrameViewState();
+}
+
+class _RelayFrameViewState extends State<_RelayFrameView> {
+  ui.Image? _image;
+  Object? _error;
+  int _decodeSeq = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _decode(widget.bytes);
+  }
+
+  @override
+  void didUpdateWidget(_RelayFrameView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.bytes, widget.bytes)) {
+      _decode(widget.bytes);
+    }
+  }
+
+  Future<void> _decode(Uint8List bytes) async {
+    final seq = ++_decodeSeq;
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      codec.dispose();
+      if (!mounted || seq != _decodeSeq) {
+        frame.image.dispose();
+        return;
+      }
+      final old = _image;
+      setState(() {
+        _image = frame.image;
+        _error = null;
+      });
+      old?.dispose();
+    } catch (e) {
+      if (!mounted || seq != _decodeSeq) return;
+      setState(() => _error = e);
+    }
+  }
+
+  @override
+  void dispose() {
+    _decodeSeq++;
+    _image?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final error = _error;
+    if (error != null) {
+      return Center(
+        child: Text(
+          '中继帧解码失败：$error\n${widget.bytes.length}字节',
+          textAlign: TextAlign.center,
+          style: const TextStyle(color: Colors.white),
+        ),
+      );
+    }
+    final image = _image;
+    if (image == null) {
+      return const SizedBox.expand();
+    }
+    return RawImage(
+      image: image,
+      width: widget.width,
+      height: widget.height,
+      fit: BoxFit.contain,
+    );
+  }
+}
+
 class RemotePage extends StatefulWidget {
   const RemotePage({super.key, required this.session, this.initialPanel});
 
@@ -3294,41 +3383,25 @@ class _RemotePageState extends State<RemotePage> {
                 animation: session,
                 builder: (_, __) {
                   final frame = session.relayFrame;
-                  // RTCVideoView 常驻底层不卸载，中继帧盖上层：
-                  // 模式切换不闪黑，冻结回中继瞬间显示保留帧。
-                  return Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      RTCVideoView(
-                        session.remoteRenderer,
-                        objectFit:
-                            RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
-                      ),
-                      if (session.showRelayFrame && frame != null)
-                        Image.memory(
-                          frame,
-                          fit: BoxFit.contain,
-                          gaplessPlayback: true,
-                          // 按显示宽解码，省内存/CPU；放大时仍可接受。
-                          cacheWidth: (constraints.maxWidth *
-                                  MediaQuery.devicePixelRatioOf(context))
-                              .round()
-                              .clamp(320, 1920),
-                          width: constraints.maxWidth,
-                          height: constraints.maxHeight,
-                          // 解码失败不许静默黑屏：把错误摆到画面上。
-                          errorBuilder: (context, error, stack) => Center(
-                            child: Text(
-                              '中继帧解码失败：$error\n'
-                              '${frame.length}字节 '
-                              '${session.relayFrameWidth}x'
-                              '${session.relayFrameHeight}',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(color: Colors.white),
-                            ),
-                          ),
-                        ),
-                    ],
+                  // 2026-12-12 真机实锤：中继帧已到手机（2.1fps、
+                  // 台式机出站 66-95KB/帧、编码管线本地复刻解码
+                  // 非黑），画面仍全黑且无解码错误。旧显示路径把
+                  // Image.memory 叠在常驻 RTCVideoView 平台视图上，
+                  // 平台视图合成/图片缓存任一环都能把帧盖成黑。
+                  // 中继显示时只画帧本身：不叠 RTCVideoView，帧字节
+                  // 直接 instantiateImageCodec 解码 RawImage 上屏，
+                  // 不走 Image.memory 缓存。
+                  if (session.showRelayFrame && frame != null) {
+                    return _RelayFrameView(
+                      frame,
+                      width: constraints.maxWidth,
+                      height: constraints.maxHeight,
+                    );
+                  }
+                  return RTCVideoView(
+                    session.remoteRenderer,
+                    objectFit:
+                        RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
                   );
                 },
               );
