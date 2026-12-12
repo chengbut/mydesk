@@ -122,6 +122,7 @@ class WebSocketSignaling implements SignalingClient {
   /// 已用过的 nonce：同一 nonce 不重复注册。
   String? _lastNonceUsed;
   int _ignoredNonceCount = 0;
+  int _peerOfflineCount = 0;
 
   /// 注册成功时刻：短命连接（疑似被同号新连接顶掉）断开时不重置
   /// 退避计数，退避逐次拉长，避免两端互相顶号约 4 秒一轮。
@@ -342,7 +343,17 @@ class WebSocketSignaling implements SignalingClient {
         _awaitingPong = false;
       } else if (decoded['type'] == 'error') {
         final code = '${decoded['code']}';
-        DiaryLog.instance.add('信令错误 $code 对方=${decoded['to']}');
+        // peer_offline 可能连刷（每帧一条）：首条+每 20 条记一次，
+        // 不刷爆 500 条日志环把关键行挤出去。
+        if (code == 'peer_offline') {
+          _peerOfflineCount++;
+          if (_peerOfflineCount == 1 || _peerOfflineCount % 20 == 0) {
+            DiaryLog.instance
+                .add('信令错误 $code 对方=${decoded['to']} 累计=$_peerOfflineCount');
+          }
+        } else {
+          DiaryLog.instance.add('信令错误 $code 对方=${decoded['to']}');
+        }
         if (code == 'peer_offline' ||
             code == 'from_mismatch' ||
             code == 'message_too_large') {

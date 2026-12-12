@@ -840,7 +840,20 @@ class PeerSession extends ChangeNotifier {
       }
       switch (kind) {
         case 'peer_offline':
-          _setState(SessionState.failed, '对方不在线（未注册到信令服务器）');
+          // 对方已离线：立刻停中继抓帧，绝不继续空发帧——空发每帧
+          // 都招来一条 peer_offline 错误，日志环被刷爆且白耗带宽
+          // （2026-12-11 真机 diary 实锤：手机掉线后帧流又空发数十秒）。
+          _stopRelayCapture();
+          _pictureWatchdogTimer?.cancel();
+          _pictureWatchdogTimer = null;
+          if (_isHost) {
+            // 被控端：对方走了就回在线待机，等下一次连接，
+            // 不把自己标成 failed 卡住后续连接。
+            await _teardownPeer();
+            _setState(SessionState.idle, '对方已离线，在线等待连接');
+          } else {
+            _setState(SessionState.failed, '对方不在线（未注册到信令服务器）');
+          }
           DiaryLog.instance.autoUpload('对方不在线');
           break;
         case 'bye':
