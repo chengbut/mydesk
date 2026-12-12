@@ -1,7 +1,6 @@
 import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io' show File, Platform;
-import 'dart:typed_data' show Uint8List;
 import 'dart:ui' as ui show Image, ImageFilter, instantiateImageCodec;
 
 import 'package:file_picker/file_picker.dart';
@@ -2168,7 +2167,7 @@ class _DeviceRow extends StatelessWidget {
 /// 帧到却全黑），解码失败把错误摆到画面上，不静默黑屏。
 class _RelayFrameView extends StatefulWidget {
   const _RelayFrameView(this.bytes,
-      {required this.width, required this.height});
+      {super.key, required this.width, required this.height});
 
   final Uint8List bytes;
   final double width;
@@ -2186,14 +2185,14 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
   @override
   void initState() {
     super.initState();
-    _decode(widget.bytes);
+    unawaited(_decode(widget.bytes));
   }
 
   @override
   void didUpdateWidget(_RelayFrameView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.bytes, widget.bytes)) {
-      _decode(widget.bytes);
+      unawaited(_decode(widget.bytes));
     }
   }
 
