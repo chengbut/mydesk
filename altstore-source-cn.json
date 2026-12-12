@@ -29,6 +29,24 @@
       },
       "versions": [
         {
+          "version": "0.2.14",
+          "buildVersion": "20",
+          "date": "2026-12-12T06:42:00Z",
+          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.14/mydesk-0.2.14-ios-unsigned.ipa",
+          "size": 13893802,
+          "localizedDescription": "mydesk 0.2.14：画面保底与稳定性修复。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.14",
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "0.2.12",
+          "buildVersion": "18",
+          "date": "2026-12-12T04:42:03Z",
+          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.12/mydesk-0.2.12-ios-unsigned.ipa",
+          "size": 13893863,
+          "localizedDescription": "mydesk 0.2.12：画面保底修复。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.12",
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "0.2.11",
           "buildVersion": "17",
           "date": "2026-12-12T04:19:31Z",
@@ -57,11 +75,11 @@
         }
       ],
       "beta": false,
-      "version": "0.2.11",
+      "version": "0.2.14",
       "versionDate": "2026-12-12",
-      "versionDescription": "mydesk 0.2.11：对方离线立刻停帧、被控端回待机，画面保底。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.11",
-      "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.11/mydesk-0.2.11-ios-unsigned.ipa",
-      "size": 13893585,
+      "versionDescription": "mydesk 0.2.14：画面保底与稳定性修复。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.14",
+      "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.14/mydesk-0.2.14-ios-unsigned.ipa",
+      "size": 13893802,
       "tintColor": "#0A84FF",
       "screenshotURLs": []
     }
