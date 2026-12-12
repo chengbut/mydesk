@@ -29,6 +29,15 @@
       },
       "versions": [
         {
+          "version": "0.2.11",
+          "buildVersion": "17",
+          "date": "2026-12-12T04:19:31Z",
+          "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.11/mydesk-0.2.11-ios-unsigned.ipa",
+          "size": 13893585,
+          "localizedDescription": "mydesk 0.2.11：对方离线立刻停帧、被控端回待机，画面保底。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.11",
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "0.2.10",
           "buildVersion": "16",
           "date": "2026-12-11T14:26:07Z",
@@ -48,11 +57,11 @@
         }
       ],
       "beta": false,
-      "version": "0.2.10",
-      "versionDate": "2026-12-11",
-      "versionDescription": "mydesk 0.2.10：Windows 被控改原生 GDI 抓屏，绕开 WebRTC 采集崩溃，中继保底画面。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.10",
-      "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.10/mydesk-0.2.10-ios-unsigned.ipa",
-      "size": 13899236,
+      "version": "0.2.11",
+      "versionDate": "2026-12-12",
+      "versionDescription": "mydesk 0.2.11：对方离线立刻停帧、被控端回待机，画面保底。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.11",
+      "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.11/mydesk-0.2.11-ios-unsigned.ipa",
+      "size": 13893585,
       "tintColor": "#0A84FF",
       "screenshotURLs": []
     }
