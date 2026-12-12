@@ -54,14 +54,18 @@ Map<String, Object?> encodeRelayBgraIsolate(
   // 防御：GDI 抓帧 alpha 恒 0，image 包四通道编码会乘黑成纯黑帧
   // （2026-12-12 真机黑屏根因）。原生层已置 255，这里再兜一层，
   // 任何来源的 BGRA 都不许带透明黑进 JPEG。
+  // MethodChannel 返回的是 unmodifiable view，原地改 alpha 会抛
+  // Unsupported operation（2026-12-12 真机：鉴权过、入站帧恒 0）。
+  // 先拷一份可写像素再置 alpha。
+  final pixels = Uint8List.fromList(bgra);
   for (var i = 3; i < width * height * 4; i += 4) {
-    bgra[i] = 255;
+    pixels[i] = 255;
   }
   final image = img.Image.fromBytes(
     width: width,
     height: height,
-    bytes: bgra.buffer,
-    bytesOffset: bgra.offsetInBytes,
+    bytes: pixels.buffer,
+    bytesOffset: pixels.offsetInBytes,
     order: img.ChannelOrder.bgra,
     numChannels: 4,
   );
@@ -70,7 +74,7 @@ Map<String, Object?> encodeRelayBgraIsolate(
   var sum = 0;
   var count = 0;
   for (var i = 0; i < width * height * 4; i += 4 * 64) {
-    sum += bgra[i] + bgra[i + 1] + bgra[i + 2];
+    sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
     count++;
   }
   result['meanRgb'] = count == 0 ? 0 : sum ~/ count;
