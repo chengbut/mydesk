@@ -2167,7 +2167,7 @@ class _DeviceRow extends StatelessWidget {
 /// 帧到却全黑），解码失败把错误摆到画面上，不静默黑屏。
 class _RelayFrameView extends StatefulWidget {
   const _RelayFrameView(this.bytes,
-      {super.key, required this.width, required this.height});
+      {required this.width, required this.height});
 
   final Uint8List bytes;
   final double width;
