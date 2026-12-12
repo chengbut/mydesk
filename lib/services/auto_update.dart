@@ -44,6 +44,17 @@ class WindowsAutoUpdater {
     try {
       final info = await UpdateChecker.check(currentVersion);
       if (info == null) return;
+      // 防更新死循环：同一目标版本只应用一次。版本常量若滞后于
+      // 实际包版本，更新后仍会误判有新版并反复下载退出重装同版，
+      // 标记文件拦住第二次。
+      final marker = File(
+          '${Directory.systemTemp.path}\\mydesk-update\\applied-version.txt');
+      try {
+        if (await marker.exists() &&
+            (await marker.readAsString()).trim() == info.latestVersion) {
+          return;
+        }
+      } catch (_) {}
       final asset = info.windowsAsset;
       if (asset == null) return;
       onStatus?.call('发现新版本 v${info.latestVersion}，正在自动下载…');
@@ -55,6 +66,10 @@ class WindowsAutoUpdater {
       onStatus?.call('新版本 v${info.latestVersion} 已下载，正在自动更新并重启…');
       final launched = await _launchUpdater(zip);
       if (launched) {
+        try {
+          await marker.parent.create(recursive: true);
+          await marker.writeAsString(info.latestVersion);
+        } catch (_) {}
         // 给 UI 一点时间显示提示，然后退出，脚本接管替换与重启。
         await Future<void>.delayed(const Duration(seconds: 2));
         exit(0);
