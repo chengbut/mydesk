@@ -89,11 +89,17 @@ Map<String, Object?> _encodeRelayImage(
             width: width, interpolation: img.Interpolation.average)
         : decoded;
     var quality = startQuality;
-    var encoded = img.encodeJpg(candidate,
+    // 四通道图直接 encodeJpg 会写成 CMYK/YCCK JPEG，手机端
+    // 解码全黑（2026-12-12 真机：帧到、3.3fps、画面黑）。
+    // 编码前强制转三通道 RGB，写标准 YCbCr JPEG。
+    final rgb = candidate.numChannels == 3
+        ? candidate
+        : candidate.convert(numChannels: 3);
+    var encoded = img.encodeJpg(rgb,
         quality: quality, chroma: img.JpegChroma.yuv420);
     while (encoded.length > relayMaxJpegBytes && quality > 34) {
       quality -= 8;
-      encoded = img.encodeJpg(candidate,
+      encoded = img.encodeJpg(rgb,
           quality: quality, chroma: img.JpegChroma.yuv420);
     }
     if (encoded.length <= relayMaxJpegBytes) {
@@ -1022,7 +1028,8 @@ class PeerSession extends ChangeNotifier {
                 _relayFramesReceived = 0;
                 _relayFpsWindowStart = now;
               }
-              if (state != SessionState.connected) {
+              if (state != SessionState.connected ||
+                  _relayRxFrames == 1) {
                 _setState(SessionState.connected, '中继模式（低帧率），正在观看');
               } else {
                 _notify();
