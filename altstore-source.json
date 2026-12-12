@@ -29,6 +29,15 @@
       },
       "versions": [
         {
+          "version": "0.2.16",
+          "buildVersion": "22",
+          "date": "2026-12-12T08:21:58Z",
+          "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.16/mydesk-0.2.16-ios-unsigned.ipa",
+          "size": 13874978,
+          "localizedDescription": "0.2.16: relay frame display fix (phone no longer black)",
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "0.2.15",
           "buildVersion": "21",
           "date": "2026-12-12T07:30:40Z",
@@ -84,11 +93,11 @@
         }
       ],
       "beta": false,
-      "version": "0.2.15",
-      "versionDate": "2026-12-12T07:30:40Z",
-      "versionDescription": "mydesk 0.2.14：画面保底与稳定性修复。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.14",
-      "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.15/mydesk-0.2.15-ios-unsigned.ipa",
-      "size": 13895851,
+      "version": "0.2.16",
+      "versionDate": "2026-12-12T08:21:58Z",
+      "versionDescription": "mydesk 0.2.16：中继画面显示修复。发布说明见 https://github.com/chengbut/mydesk/releases/tag/v0.2.16",
+      "downloadURL": "https://github.com/chengbut/mydesk/releases/download/v0.2.16/mydesk-0.2.16-ios-unsigned.ipa",
+      "size": 13874978,
       "tintColor": "#0A84FF",
       "screenshotURLs": []
     }
