@@ -1,7 +1,8 @@
 import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io' show File, Platform;
-import 'dart:ui' as ui show Image, ImageFilter, instantiateImageCodec;
+import 'dart:ui' as ui
+    show Codec, Image, ImageByteFormat, ImageFilter, instantiateImageCodec;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -38,7 +39,7 @@ void main() async {
 const kIsTvBuild = bool.fromEnvironment('TV');
 
 /// 与 pubspec.yaml version 同步，每版递增；五端统一版本号，TV 版不加后缀。
-const kAppVersion = '0.2.17';
+const kAppVersion = '0.2.18';
 
 /// 宽屏（TV/大屏）判定：>900dp 或 TV 版构建时放大字号与间距，
 /// 遥控焦点在大屏上更易看清。
@@ -2179,10 +2180,13 @@ class _RelayFrameView extends StatefulWidget {
 
 class _RelayFrameViewState extends State<_RelayFrameView> {
   ui.Image? _image;
+  ui.Codec? _codec;
   Object? _error;
   bool _decoding = false;
   Uint8List? _pending;
   bool _loggedFirst = false;
+  int _decodedCount = 0;
+  int? _firstMeanRgb;
 
   @override
   void initState() {
@@ -2214,21 +2218,28 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
     try {
       final codec = await ui.instantiateImageCodec(bytes);
       final frame = await codec.getNextFrame();
-      codec.dispose();
       if (!mounted) {
         frame.image.dispose();
+        codec.dispose();
         return;
       }
+      // codec 不立即 dispose：部分平台上 dispose 后已取出的
+      // image 可能失效变黑，保留到下一帧解码成功再释放旧的。
       final old = _image;
+      final oldCodec = _codec;
+      _codec = codec;
       setState(() {
         _image = frame.image;
         _error = null;
+        _decodedCount++;
       });
       old?.dispose();
+      oldCodec?.dispose();
       if (!_loggedFirst) {
         _loggedFirst = true;
         DiaryLog.instance.add('中继帧首帧解码上屏 '
             '${frame.image.width}x${frame.image.height} ${bytes.length}字节');
+        unawaited(_sampleMeanRgb(frame.image));
       }
     } catch (e) {
       if (mounted) setState(() => _error = e);
@@ -2243,10 +2254,34 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
     }
   }
 
+  // 首帧抽样平均亮度摆到画面角落：黑屏时一眼分清是帧内容黑、
+  // 解码黑还是没上屏，不再靠猜。
+  Future<void> _sampleMeanRgb(ui.Image image) async {
+    try {
+      final data =
+          await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (data == null) return;
+      final px = data.buffer.asUint8List();
+      var sum = 0;
+      var count = 0;
+      for (var i = 0; i + 2 < px.length; i += 4 * 64) {
+        sum += px[i] + px[i + 1] + px[i + 2];
+        count++;
+      }
+      if (count == 0) return;
+      final mean = sum ~/ count;
+      DiaryLog.instance.add('中继首帧解码后平均RGB=$mean');
+      if (mounted) setState(() => _firstMeanRgb = mean);
+    } catch (e) {
+      DiaryLog.instance.add('中继首帧亮度抽样失败 $e');
+    }
+  }
+
   @override
   void dispose() {
     _pending = null;
     _image?.dispose();
+    _codec?.dispose();
     super.dispose();
   }
 
@@ -2271,13 +2306,57 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
         ),
       );
     }
-    return RawImage(
-      image: image,
-      width: widget.width,
-      height: widget.height,
-      fit: BoxFit.contain,
+    // CustomPaint 直绘，不走 RawImage 的尺寸/fit 协商。
+    return Stack(
+      children: [
+        Positioned.fill(
+          child: CustomPaint(painter: _RelayFramePainter(image)),
+        ),
+        Positioned(
+          left: 8,
+          bottom: 8,
+          child: IgnorePointer(
+            child: Text(
+              '帧诊断 解码成功=$_decodedCount '
+              '${image.width}x${image.height} '
+              '首帧RGB=${_firstMeanRgb ?? '…'}',
+              style: const TextStyle(
+                color: Colors.white70,
+                fontSize: 11,
+                shadows: [Shadow(color: Colors.black, blurRadius: 4)],
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
+}
+
+class _RelayFramePainter extends CustomPainter {
+  const _RelayFramePainter(this.image);
+
+  final ui.Image image;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final src = Rect.fromLTWH(
+        0, 0, image.width.toDouble(), image.height.toDouble());
+    final scale = [
+      size.width / image.width,
+      size.height / image.height,
+    ].reduce((a, b) => a < b ? a : b);
+    final w = image.width * scale;
+    final h = image.height * scale;
+    final dst = Rect.fromLTWH(
+        (size.width - w) / 2, (size.height - h) / 2, w, h);
+    canvas.drawImageRect(
+        image, src, dst, Paint()..filterQuality = FilterQuality.medium);
+  }
+
+  @override
+  bool shouldRepaint(_RelayFramePainter oldDelegate) =>
+      !identical(oldDelegate.image, image);
 }
 
 class RemotePage extends StatefulWidget {

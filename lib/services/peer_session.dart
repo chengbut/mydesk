@@ -1773,8 +1773,13 @@ class PeerSession extends ChangeNotifier {
   /// 解码在涨但没上屏时用户至少看得见中继画面。
   bool get directProvenOnScreen =>
       _directProbationPassed && remoteRenderer.videoWidth > 0;
-  bool get showRelayFrame =>
-      relayFrame != null && (relayMode || !directProvenOnScreen);
+  // 2026-12-12 23:11 真机 0.2.17 双端：手机版本证实 0.2.17、
+  // 台式机出站 84 帧真画面（首帧平均 RGB=347），手机仍黑。
+  // 旧门控 relayMode/directProven 任一翻转就把 UI 切回黑的
+  // RTCVideoView（Windows 被控根本不发 WebRTC 视频轨）。
+  // 改为：中继帧新鲜（6 秒内到过）就必显示中继帧，不看直连
+  // 证明；中继断流后才回直连视图。
+  bool get showRelayFrame => relayFrame != null && _relayPictureLive;
 
   bool get _relayPictureLive {
     final last = _lastRelayFrameAt;
