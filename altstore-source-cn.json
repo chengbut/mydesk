@@ -29,6 +29,15 @@
       },
       "versions": [
         {
+          "version": "0.2.18",
+          "buildVersion": "24",
+          "date": "2026-12-12T15:37:44Z",
+          "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.18/mydesk-0.2.18-ios-unsigned.ipa",
+          "size": 13874457,
+          "localizedDescription": "0.2.18: relay frames always display when fresh, frame diagnostics on screen",
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "0.2.17",
           "buildVersion": "23",
           "date": "2026-12-12T08:50:55Z",
@@ -102,11 +111,11 @@
         }
       ],
       "beta": false,
-      "version": "0.2.17",
-      "versionDate": "2026-12-12T08:50:55Z",
-      "versionDescription": "mydesk 0.2.17",
-      "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.17/mydesk-0.2.17-ios-unsigned.ipa",
-      "size": 13877798,
+      "version": "0.2.18",
+      "versionDate": "2026-12-12T15:37:44Z",
+      "versionDescription": "mydesk 0.2.18",
+      "downloadURL": "https://ghfast.top/https://github.com/chengbut/mydesk/releases/download/v0.2.18/mydesk-0.2.18-ios-unsigned.ipa",
+      "size": 13874457,
       "tintColor": "#0A84FF",
       "screenshotURLs": []
     }
