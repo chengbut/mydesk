@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 
 import 'clipboard_sync.dart';
 import 'connection_history.dart';
+import 'connection_path.dart';
 import 'diary_log.dart';
 import 'device_identity.dart';
 import 'file_transfer.dart';
@@ -19,6 +20,8 @@ import 'relay_protocol.dart';
 import 'screen_broadcast.dart';
 import 'signaling.dart';
 import 'trusted_devices.dart';
+
+export 'connection_path.dart' show ConnectionPath, ConnectionPathTier;
 
 enum SessionState { idle, connecting, authenticating, connected, failed }
 
@@ -119,6 +122,43 @@ Map<String, Object?> _encodeRelayImage(
     'tooBig': true,
   };
 }
+
+/// 未知路径的占位值：断开/重连/还没拿到 stats 时如实显示未知，
+/// 不许拿上一场会话的层级冒充当前连接。
+const unknownConnectionPath =
+    ConnectionPath(tier: ConnectionPathTier.unknown);
+
+/// wss 信令中继帧正在顶画面时的有效路径。注意它和 TURN 中继是
+/// 两种中继（一个经信令服务器转发 JPEG 帧、一个经 TURN 转发
+/// WebRTC 媒体），但对用户都是第三层「中继兜底」：画面经服务器
+/// 转发、延迟较高，界面必须带警告语义，不能因为 ICE 本身是
+/// 直连就把正在看的中继画面标成直连。
+const relayFrameConnectionPath =
+    ConnectionPath(tier: ConnectionPathTier.relay);
+
+/// 把 ICE 选路结果与 wss 中继帧的实际显示状态合成「用户此刻
+/// 看到的画面走哪一层」：
+/// - 中继帧正在显示（[relayFrameShowing]）→ 中继兜底；
+/// - 已切中继模式但直连画面还没活过来 → 中继兜底（等待首帧
+///   也不冒充直连）；
+/// - 其余情况以 ICE selected candidate pair 的分类为准。
+ConnectionPath resolveEffectiveConnectionPath({
+  required ConnectionPath icePath,
+  required bool relayFrameShowing,
+  required bool relayMode,
+  required bool directPictureLive,
+}) {
+  if (relayFrameShowing) return relayFrameConnectionPath;
+  if (relayMode && !directPictureLive) return relayFrameConnectionPath;
+  return icePath;
+}
+
+/// 中继层级的警告文案（UI 顶栏/状态行用）；直连与未知返回空串，
+/// 未知由 label 本身如实表达，不额外吓人。
+String connectionPathWarningFor(ConnectionPathTier tier) =>
+    tier == ConnectionPathTier.relay
+        ? '注意：当前经中继转发，延迟较高、帧率受限'
+        : '';
 
 class PeerSession extends ChangeNotifier {
   PeerSession({
@@ -231,9 +271,49 @@ class PeerSession extends ChangeNotifier {
   int statsWidth = 0;
   int statsHeight = 0;
 
+  /// ICE selected candidate pair 的三层分类（getStats 轮询更新，
+  /// 与 [statsRttMs]/[statsFps] 同一轮采样、同一节拍通知 UI）。
+  /// 断开/重连/ICE 中断即重置为未知，不拿旧层级冒充。
+  ConnectionPath _iceConnectionPath = unknownConnectionPath;
+
+  /// 纯 ICE 选路层级（不含 wss 中继帧的显示状态），日记归因用。
+  ConnectionPath get iceConnectionPath => _iceConnectionPath;
+
+  /// 用户此刻看到的画面实际走哪一层：wss 中继帧顶画面时如实
+  /// 报中继兜底，其余以 ICE 分类为准。UI 顶栏显示这个。
+  /// 本对象是 ChangeNotifier，层级变化随 stats 轮询的
+  /// notifyListeners 一起被 UI 监听到，不另开通知通道。
+  ConnectionPath get connectionPath => resolveEffectiveConnectionPath(
+        icePath: _iceConnectionPath,
+        relayFrameShowing: showRelayFrame,
+        relayMode: relayMode,
+        directPictureLive: _directPictureLive,
+      );
+
+  ConnectionPathTier get connectionPathTier => connectionPath.tier;
+  String get connectionPathLabel => connectionPath.label;
+  String get connectionPathDescription => connectionPath.description;
+  bool get connectionPathIsDirect => connectionPath.isDirect;
+
+  /// 是否中继兜底（UI 据此上警告色）；直连/未知为 false。
+  bool get connectionPathIsRelay =>
+      connectionPathTier == ConnectionPathTier.relay;
+
+  /// 中继警告文案，非中继为空串。
+  String get connectionPathWarning =>
+      connectionPathWarningFor(connectionPathTier);
+
+  void _resetConnectionPath() {
+    _iceConnectionPath = unknownConnectionPath;
+  }
+
   String get statsText {
     if (state != SessionState.connected) return '';
     final parts = <String>[
+      // 路径层级排第一：中继带警告语义，未知如实显示未知。
+      connectionPathIsRelay
+          ? '中继兜底（延迟较高）'
+          : connectionPathLabel,
       if (statsRttMs > 0) '延迟 ${statsRttMs}ms',
       if (statsBitrateKbps > 0) '码率 ${statsBitrateKbps}kbps',
       if (statsFps > 0) '帧率 ${statsFps.toStringAsFixed(0)}',
@@ -384,9 +464,15 @@ class PeerSession extends ChangeNotifier {
   int _relayRxDropped = 0;
   int _lastRelayFrameBytes = 0;
 
-  String get transportModeText => relayMode
-      ? '中继模式（低帧率${relayFps > 0 ? ' ${relayFps.toStringAsFixed(1)}fps' : ''}）'
-      : '直连模式';
+  /// 传输模式文案与三层路径对齐：中继明确带警告语义，
+  /// 直连分清局域网/Tailscale 与公网打洞，未知不冒充直连。
+  String get transportModeText {
+    if (connectionPathIsRelay) {
+      return '中继兜底（延迟较高，低帧率'
+          '${relayFps > 0 ? ' ${relayFps.toStringAsFixed(1)}fps' : ''}）';
+    }
+    return connectionPathLabel;
+  }
   int _statsLastBytes = 0;
   DateTime? _statsLastAt;
   int _goodStatsStreak = 0;
@@ -567,6 +653,8 @@ class PeerSession extends ChangeNotifier {
       } else if (s ==
           RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
         // 抖动宽限：先提示、10 秒内自愈就不拆会话；超时尝试 ICE restart。
+        // 路径层级先重置为未知：中断期间不许继续标上一刻的直连。
+        _resetConnectionPath();
         _clearDirectStreak();
         _setState(SessionState.connected, '连接中断，等待恢复…');
         _iceGraceTimer?.cancel();
@@ -608,6 +696,8 @@ class PeerSession extends ChangeNotifier {
     final pc = _pc;
     if (pc == null || _disposed) return;
     try {
+      // 重新选路：旧层级作废，等新一轮 stats 判定。
+      _resetConnectionPath();
       DiaryLog.instance.add('尝试 ICE restart');
       final offer = await pc.createOffer({'iceRestart': true});
       await pc.setLocalDescription(offer);
@@ -619,12 +709,18 @@ class PeerSession extends ChangeNotifier {
     }
   }
 
+  bool _statsPolling = false;
+
   void _startStats() {
     _statsTimer?.cancel();
     _statsLastBytes = 0;
     _statsLastAt = null;
+    // 新一轮 ICE 连接：旧层级作废，等本轮 stats 重新判定。
+    _resetConnectionPath();
     _statsTimer =
         Timer.periodic(const Duration(seconds: 1), (_) => _pollStats());
+    // 立刻采一轮，路径标签不用等满 1 秒才从未知变真实层级。
+    unawaited(_pollStats());
   }
 
   void _stopStats() {
@@ -633,24 +729,67 @@ class PeerSession extends ChangeNotifier {
     statsRttMs = 0;
     statsBitrateKbps = 0;
     statsFps = 0;
+    // 断开即未知：不许 UI 继续显示上一场的直连/中继层级。
+    _resetConnectionPath();
   }
 
-  /// 轮询 getStats：candidate-pair 取 RTT，视频入/出流取码率与帧率。
-  /// 各平台 stats 字段不完全一致，全部防御式解析，拿不到就跳过本轮。
+  /// 轮询 getStats：selected candidate-pair 取三层路径与 RTT，
+  /// 视频入/出流取码率与帧率，同一轮采样一起通知 UI，路径标签
+  /// 与延迟/帧率永远是同一时刻的口径。各平台 stats 字段不完全
+  /// 一致，全部防御式解析，拿不到就跳过本轮（层级保持上轮值，
+  /// 断开/重连的重置在 _stopStats/_startStats 做）。
   Future<void> _pollStats() async {
     final pc = _pc;
-    if (pc == null || _disposed) return;
+    if (pc == null || _disposed || _statsPolling) return;
+    _statsPolling = true;
     try {
       final report = await pc.getStats();
+      // 摊平成 connection_path 的输入格式做 selected pair 分类。
+      final flatStats = <Map<String, Object?>>[
+        for (final stat in report)
+          {'id': stat.id, 'type': stat.type, 'values': stat.values},
+      ];
+      final parsedPath = parseSelectedConnectionPath(flatStats);
+      if (parsedPath != null &&
+          parsedPath.tier != _iceConnectionPath.tier) {
+        DiaryLog.instance.add('连接路径层级 '
+            '${_iceConnectionPath.tier.name} -> ${parsedPath.tier.name} '
+            '本地候选=${parsedPath.local?.type ?? '?'} '
+            '远端候选=${parsedPath.remote?.type ?? '?'}');
+        _iceConnectionPath = parsedPath;
+      } else if (parsedPath != null) {
+        // 层级没变也刷新两端 candidate 明细（地址可能已切换）。
+        _iceConnectionPath = parsedPath;
+      }
       var bytes = 0;
       var isVideoBytes = false;
       var framesDecoded = -1;
       var framesEncoded = -1;
+      // RTT 只认 selected/nominated 的 pair，与路径层级同口径；
+      // 旧写法任一 candidate-pair 的 RTT 都收，多 pair 时会把
+      // 没在跑流量的那条延迟显示出来。优先级与
+      // parseSelectedConnectionPath 对齐，实在没有标记时才退回
+      // 任一 succeeded pair。
+      var bestPairScore = -1;
+      var bestPairRttMs = 0;
       for (final stat in report) {
         final values = stat.values;
         if (stat.type == 'candidate-pair') {
           final rtt = values['currentRoundTripTime'];
-          if (rtt is num && rtt > 0) statsRttMs = (rtt * 1000).round();
+          if (rtt is num && rtt > 0) {
+            final score = values['selected'] == true
+                ? 3
+                : (values['nominated'] == true &&
+                        values['state'] == 'succeeded')
+                    ? 2
+                    : values['state'] == 'succeeded'
+                        ? 1
+                        : 0;
+            if (score > bestPairScore) {
+              bestPairScore = score;
+              bestPairRttMs = (rtt * 1000).round();
+            }
+          }
         } else if (stat.type == 'inbound-rtp' || stat.type == 'outbound-rtp') {
           if ('${values['kind'] ?? values['mediaType'] ?? 'video'}' ==
               'video') {
@@ -735,10 +874,13 @@ class PeerSession extends ChangeNotifier {
         _statsLastBytes = bytes;
         _statsLastAt = DateTime.now();
       }
+      if (bestPairRttMs > 0) statsRttMs = bestPairRttMs;
       _applyAdaptiveBitrate();
       _notify();
     } catch (_) {
       // stats 拿不到不影响会话。
+    } finally {
+      _statsPolling = false;
     }
   }
 
@@ -1716,6 +1858,8 @@ class PeerSession extends ChangeNotifier {
   /// relay_hello）都必须走这里，残留状态曾让第二次连接无画面。
   void _resetRelayState() {
     _stopRelayCapture();
+    // 新会话/断开：连接路径层级一并回到未知，不带上一场残留。
+    _resetConnectionPath();
     relayMode = false;
     relayFrame = null;
     relayFrameWidth = 0;

@@ -2,9 +2,10 @@ import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io' show File, Platform;
 import 'dart:ui' as ui
-    show Codec, Image, ImageByteFormat, ImageFilter, instantiateImageCodec;
+    show Codec, Image, ImageByteFormat, instantiateImageCodec;
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 // material.dart 在新版 Flutter 标为 deprecated，material_ui 迁移单独评估，暂保留。
@@ -23,6 +24,8 @@ import 'services/peer_session.dart';
 import 'services/quality_settings.dart';
 import 'services/signaling.dart';
 import 'services/trusted_devices.dart';
+import 'ui/adaptive.dart';
+import 'ui/tokens.dart';
 import 'services/update_check.dart';
 
 void main() async {
@@ -62,36 +65,62 @@ final ButtonStyle _dialogFilledStyle = FilledButton.styleFrom(
 );
 
 /// 真实反馈：短提示（复制成功/发送失败/模式说明等），不静默。
+/// iOS/macOS 按 HIG 用悬浮轻提示，不用 Material SnackBar。
 void _toast(BuildContext context, String message) {
-  ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(
-      SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
-    );
+  final tokens = UiTokens.of(context);
+  if (!tokens.isApple) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
+      );
+    return;
+  }
+  final overlay = Overlay.of(context);
+  final entry = OverlayEntry(
+    builder: (_) => Positioned(
+      left: 24,
+      right: 24,
+      bottom: 96,
+      child: IgnorePointer(
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+            decoration: BoxDecoration(
+              color: tokens.dark
+                  ? const Color(0xE63A3A3C)
+                  : const Color(0xE61C1C1E),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              message,
+              style: const TextStyle(color: Colors.white, fontSize: 15),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  overlay.insert(entry);
+  Future<void>.delayed(const Duration(seconds: 3), entry.remove);
 }
 
-const _teal = Color(0xFF2DD4BF);
-const _blue = Color(0xFF2563EB);
-const _deep = Color(0xFF06121F);
+/// 状态语义色（在线绿），不再是品牌青。品牌/主色走各端系统色令牌。
+const _teal = Color(0xFF34C759);
 
 class MyDeskApp extends StatelessWidget {
   const MyDeskApp({super.key});
 
-
   @override
   Widget build(BuildContext context) {
+    final platform = detectUiPlatform();
     return MaterialApp(
       title: 'mydesk',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: _teal,
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: _deep,
-        focusColor: _teal.withValues(alpha: 0.35),
-        useMaterial3: true,
-      ),
+      // 各端官方规范主题，深浅色跟随系统（docs/ui-platform-spec.md）。
+      theme: buildUiTheme(platform, Brightness.light),
+      darkTheme: buildUiTheme(platform, Brightness.dark),
+      themeMode: ThemeMode.system,
       // 遥控方向键/键盘按阅读顺序在可聚焦控件间移动。
       builder: (context, child) => FocusTraversalGroup(
         policy: ReadingOrderTraversalPolicy(),
@@ -102,160 +131,25 @@ class MyDeskApp extends StatelessWidget {
   }
 }
 
-/// 深蓝青渐变 + 光晕，液态玻璃的底。
-class _GlassBackground extends StatelessWidget {
-  const _GlassBackground({required this.child});
-
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      children: [
-        const Positioned.fill(
-          child: DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Color(0xFF0A1E3C),
-                  Color(0xFF06283D),
-                  Color(0xFF04332F),
-                  _deep,
-                ],
-                stops: [0, 0.38, 0.72, 1],
-              ),
-            ),
-          ),
-        ),
-        const _Orb(
-          top: -120,
-          left: -80,
-          size: 320,
-          color: Color(0x552563EB),
-        ),
-        const _Orb(
-          top: 180,
-          right: -140,
-          size: 360,
-          color: Color(0x442DD4BF),
-        ),
-        const _Orb(
-          bottom: -160,
-          left: 40,
-          size: 300,
-          color: Color(0x3314B8A6),
-        ),
-        child,
-      ],
-    );
-  }
-}
-
-class _Orb extends StatelessWidget {
-  const _Orb({
-    this.top,
-    this.left,
-    this.right,
-    this.bottom,
-    required this.size,
-    required this.color,
-  });
-
-  final double? top;
-  final double? left;
-  final double? right;
-  final double? bottom;
-  final double size;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Positioned(
-      top: top,
-      left: left,
-      right: right,
-      bottom: bottom,
-      child: IgnorePointer(
-        child: Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            gradient: RadialGradient(
-              colors: [color, color.withValues(alpha: 0)],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-/// 半透明毛玻璃卡片：模糊 + 高光描边 + 柔和阴影。
+/// 旧玻璃组件名保留作委托，内部已换平台自适应实现（段1）。
+/// 远控页（段5）调用点零改动；新代码直接用 lib/ui/adaptive.dart。
 class _GlassCard extends StatelessWidget {
   const _GlassCard({
     required this.child,
-    this.padding = const EdgeInsets.all(24),
-    this.radius = 28,
+    this.padding = const EdgeInsets.all(20),
+    this.radius,
   });
 
   final Widget child;
   final EdgeInsets padding;
-  final double radius;
+  final double? radius;
 
   @override
-  Widget build(BuildContext context) {
-    final borderRadius = BorderRadius.circular(radius);
-    return Container(
-      decoration: BoxDecoration(
-        borderRadius: borderRadius,
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.35),
-            blurRadius: 32,
-            offset: const Offset(0, 16),
-          ),
-          BoxShadow(
-            color: _teal.withValues(alpha: 0.10),
-            blurRadius: 48,
-            offset: const Offset(0, 8),
-          ),
-        ],
-      ),
-      child: ClipRRect(
-        borderRadius: borderRadius,
-        child: BackdropFilter(
-          filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
-          child: Container(
-            padding: padding,
-            decoration: BoxDecoration(
-              borderRadius: borderRadius,
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Colors.white.withValues(alpha: 0.16),
-                  Colors.white.withValues(alpha: 0.06),
-                  _teal.withValues(alpha: 0.05),
-                ],
-              ),
-              border: Border.all(
-                color: Colors.white.withValues(alpha: 0.28),
-                width: 1.2,
-              ),
-            ),
-            child: child,
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) =>
+      AdaptiveCard(padding: padding, radius: radius, child: child);
 }
 
-/// 玻璃按钮：遥控/键盘焦点时描边加粗变青、阴影加强，TV 大屏上一眼可见。
-class _GlassButton extends StatefulWidget {
+class _GlassButton extends StatelessWidget {
   const _GlassButton({
     required this.label,
     required this.icon,
@@ -271,87 +165,13 @@ class _GlassButton extends StatefulWidget {
   final bool autofocus;
 
   @override
-  State<_GlassButton> createState() => _GlassButtonState();
-}
-
-class _GlassButtonState extends State<_GlassButton> {
-  bool _focused = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final wide = _isWide(context);
-    final radius = BorderRadius.circular(18);
-    return Container(
-      decoration: BoxDecoration(
-        borderRadius: radius,
-        gradient: widget.primary
-            ? const LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [Color(0xFF2DD4BF), Color(0xFF0EA5E9), _blue],
-              )
-            : LinearGradient(
-                colors: [
-                  Colors.white.withValues(alpha: 0.14),
-                  Colors.white.withValues(alpha: 0.05),
-                ],
-              ),
-        border: Border.all(
-          color: _focused
-              ? _teal
-              : Colors.white.withValues(alpha: widget.primary ? 0.45 : 0.25),
-          width: _focused ? 2.4 : 1,
-        ),
-        boxShadow: _focused || widget.primary
-            ? [
-                BoxShadow(
-                  color: _teal.withValues(alpha: _focused ? 0.55 : 0.35),
-                  blurRadius: _focused ? 32 : 24,
-                  offset: const Offset(0, 10),
-                ),
-              ]
-            : null,
-      ),
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: widget.onPressed,
-          autofocus: widget.autofocus,
-          canRequestFocus: widget.onPressed != null,
-          focusColor: _teal.withValues(alpha: 0.30),
-          hoverColor: _teal.withValues(alpha: 0.18),
-          onFocusChange: (focused) => setState(() => _focused = focused),
-          borderRadius: radius,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: _kMinTouch),
-            child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: wide ? 24 : 16,
-              vertical: wide ? 16 : 11,
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(widget.icon, size: wide ? 24 : 20, color: Colors.white),
-                SizedBox(width: wide ? 10 : 8),
-                Text(
-                  widget.label,
-                  maxLines: 1,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: wide ? 19 : 16,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ],
-            ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => AdaptiveButton(
+        label: label,
+        icon: icon,
+        onPressed: onPressed,
+        primary: primary,
+        autofocus: autofocus,
+      );
 }
 
 class _GlassField extends StatelessWidget {
@@ -376,43 +196,16 @@ class _GlassField extends StatelessWidget {
   final ValueChanged<String>? onSubmitted;
 
   @override
-  Widget build(BuildContext context) {
-    final wide = _isWide(context);
-    final radius = BorderRadius.circular(18);
-    OutlineInputBorder border(Color color, [double width = 1]) {
-      return OutlineInputBorder(
-        borderRadius: radius,
-        borderSide: BorderSide(color: color, width: width),
+  Widget build(BuildContext context) => AdaptiveField(
+        controller: controller,
+        label: label,
+        icon: icon,
+        hint: hint,
+        helper: helper,
+        obscure: obscure,
+        keyboardType: keyboardType,
+        onSubmitted: onSubmitted,
       );
-    }
-
-    return TextField(
-      controller: controller,
-      obscureText: obscure,
-      keyboardType: keyboardType,
-      onSubmitted: onSubmitted,
-      style: TextStyle(color: Colors.white, fontSize: wide ? 19 : 16),
-      cursorColor: _teal,
-      decoration: InputDecoration(
-        labelText: label,
-        hintText: hint,
-        helperText: helper,
-        helperStyle: TextStyle(color: Colors.white.withValues(alpha: 0.55)),
-        labelStyle: TextStyle(color: Colors.white.withValues(alpha: 0.75)),
-        hintStyle: TextStyle(color: Colors.white.withValues(alpha: 0.35)),
-        prefixIcon: Icon(icon, color: _teal.withValues(alpha: 0.9)),
-        filled: true,
-        fillColor: Colors.white.withValues(alpha: 0.08),
-        contentPadding: EdgeInsets.symmetric(
-          horizontal: wide ? 22 : 18,
-          vertical: wide ? 22 : 18,
-        ),
-        border: border(Colors.white.withValues(alpha: 0.18)),
-        enabledBorder: border(Colors.white.withValues(alpha: 0.18)),
-        focusedBorder: border(_teal.withValues(alpha: 0.85), 1.6),
-      ),
-    );
-  }
 }
 
 class _StatusPill extends StatelessWidget {
@@ -422,41 +215,8 @@ class _StatusPill extends StatelessWidget {
   final Color dotColor;
 
   @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: _GlassCard(
-        radius: 999,
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 9,
-              height: 9,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: dotColor,
-                boxShadow: [
-                  BoxShadow(color: dotColor, blurRadius: 10, spreadRadius: 1),
-                ],
-              ),
-            ),
-            const SizedBox(width: 10),
-            Flexible(
-              child: Text(
-                text,
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.88),
-                  fontSize: _isWide(context) ? 17 : 14,
-                  fontWeight: FontWeight.w500,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) =>
+      AdaptiveStatusPill(text: text, dotColor: dotColor);
 }
 
 /// 已保存设备（UU 远程式设备列表）：一键连接用，密码只存本机。
@@ -523,7 +283,7 @@ class _HomePageState extends State<HomePage> {
   QualityPreset _qualityPreset = QualitySettings.defaultPreset;
   List<_SavedDevice> _savedDevices = const [];
 
-  /// 首页分栏：0 设备 / 1 连接 / 2 设置，不再一页长列表全堆。
+  /// UU 导航：0 设备 / 1 协助 / 2 文件 / 3 我的（设置整体进「我的」）。
   int _homeTab = 0;
 
   bool get _isIOS => !kIsWeb && Platform.isIOS;
@@ -591,55 +351,26 @@ class _HomePageState extends State<HomePage> {
   }
 
   /// 被控端连接确认弹窗（非无人值守时每次问）。
-  Future<bool> _askConsent(String remoteId) async {
-    if (!mounted) return false;
-    final ok = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('有人请求控制本机'),
-        content: Text('设备 $remoteId 请求连接并控制本机。\n只接受你认识的人。'),
-        actions: [
-          TextButton(
-            style: _dialogButtonStyle,
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('拒绝'),
-          ),
-          FilledButton(
-            style: _dialogFilledStyle,
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('接受'),
-          ),
-        ],
-      ),
+  Future<bool> _askConsent(String remoteId) {
+    return showAdaptiveConfirm(
+      context,
+      title: '有人请求控制本机',
+      content: '设备 $remoteId 请求连接并控制本机。\n只接受你认识的人。',
+      confirmLabel: '接受',
+      cancelLabel: '拒绝',
     );
-    return ok ?? false;
   }
 
   /// 收到文件前的确认弹窗。
-  Future<bool> _askFileAccept(String name, int size) async {
-    if (!mounted) return false;
+  Future<bool> _askFileAccept(String name, int size) {
     final mb = (size / 1024 / 1024).toStringAsFixed(1);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('对方要发送文件'),
-        content: Text('$name（$mb MB）\n接收后保存到下载/文档目录的 mydesk 文件夹。'),
-        actions: [
-          TextButton(
-            style: _dialogButtonStyle,
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('拒绝'),
-          ),
-          FilledButton(
-            style: _dialogFilledStyle,
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('接收'),
-          ),
-        ],
-      ),
+    return showAdaptiveConfirm(
+      context,
+      title: '对方要发送文件',
+      content: '$name（$mb MB）\n接收后保存到下载/文档目录的 mydesk 文件夹。',
+      confirmLabel: '接收',
+      cancelLabel: '拒绝',
     );
-    return ok ?? false;
   }
 
   Future<void> _saveSettings() async {
@@ -705,10 +436,10 @@ class _HomePageState extends State<HomePage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
+              Text(
                 '设置连接密码',
                 style: TextStyle(
-                  color: Colors.white,
+                  color: Theme.of(context).colorScheme.onSurface,
                   fontSize: 20,
                   fontWeight: FontWeight.bold,
                 ),
@@ -750,9 +481,7 @@ class _HomePageState extends State<HomePage> {
     if (ok == true && controller.text.isNotEmpty) {
       if (controller.text.length < 6) {
         if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('密码至少 6 位，太短容易被猜中')),
-          );
+          _toast(context, '密码至少 6 位，太短容易被猜中');
         }
         return;
       }
@@ -876,11 +605,11 @@ class _HomePageState extends State<HomePage> {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(icon, color: Colors.white, size: 26),
+                Icon(icon, color: Theme.of(context).colorScheme.onSurface, size: 26),
                 const SizedBox(height: 6),
                 Text(
                   label,
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                  style: TextStyle(color: Theme.of(context).colorScheme.onSurface, fontSize: 13),
                 ),
               ],
             ),
@@ -903,7 +632,7 @@ class _HomePageState extends State<HomePage> {
                 height: _kMinTouch,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: Colors.white.withValues(alpha: 0.14),
+                  color: Theme.of(context).colorScheme.outlineVariant,
                 ),
                 child: IconButton(
                   tooltip: '刷新在线状态',
@@ -914,7 +643,7 @@ class _HomePageState extends State<HomePage> {
                   padding: EdgeInsets.zero,
                   icon: const Icon(
                     Icons.refresh_rounded,
-                    color: Colors.white,
+                    color: Theme.of(context).colorScheme.onSurface,
                     size: 20,
                   ),
                   onPressed: () async {
@@ -962,7 +691,7 @@ class _HomePageState extends State<HomePage> {
                   minWidth: _kMinTouch,
                   minHeight: _kMinTouch,
                 ),
-                icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
+                icon: Icon(Icons.more_vert_rounded, color: Theme.of(context).colorScheme.onSurfaceVariant),
                 onPressed: () => _renameDevice(device),
               ),
             ],
@@ -971,8 +700,8 @@ class _HomePageState extends State<HomePage> {
           // 设备名独占整行完整显示，不再被徽标/按钮挤成省略号。
           Text(
             device.displayName,
-            style: const TextStyle(
-              color: Colors.white,
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurface,
               fontSize: 22,
               fontWeight: FontWeight.bold,
             ),
@@ -980,7 +709,7 @@ class _HomePageState extends State<HomePage> {
           Text(
             device.formattedId,
             style: TextStyle(
-              color: Colors.white.withValues(alpha: 0.6),
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
               fontSize: 14,
             ),
           ),
@@ -1057,9 +786,9 @@ class _HomePageState extends State<HomePage> {
   void _showHomeMoreTools(_SavedDevice device) {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF1C2422),
+      backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (sheetContext) {
         Widget row(IconData icon, String label, VoidCallback onTap) {
@@ -1069,17 +798,17 @@ class _HomePageState extends State<HomePage> {
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
               child: Row(
                 children: [
-                  Icon(icon, color: Colors.white70, size: 24),
+                  Icon(icon, color: Theme.of(context).colorScheme.onSurfaceVariant, size: 24),
                   const SizedBox(width: 14),
                   Expanded(
                     child: Text(
                       label,
-                      style: const TextStyle(color: Colors.white, fontSize: 16),
+                      style: TextStyle(color: Theme.of(context).colorScheme.onSurface, fontSize: 16),
                     ),
                   ),
                   const Icon(
                     Icons.chevron_right_rounded,
-                    color: Colors.white38,
+                    color: Theme.of(context).colorScheme.outline,
                   ),
                 ],
               ),
@@ -1098,7 +827,7 @@ class _HomePageState extends State<HomePage> {
                   '更多工具',
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    color: Colors.white,
+                    color: Theme.of(context).colorScheme.onSurface,
                     fontSize: 18,
                     fontWeight: FontWeight.bold,
                   ),
@@ -1106,7 +835,7 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 12),
                 Container(
                   decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.12),
+                    color: Theme.of(context).colorScheme.outlineVariant,
                     borderRadius: BorderRadius.circular(20),
                   ),
                   child: Column(
@@ -1115,24 +844,24 @@ class _HomePageState extends State<HomePage> {
                         Navigator.pop(sheetContext);
                         _connectSaved(device, openPanel: 'file');
                       }),
-                      const Divider(color: Colors.white12, height: 1),
+                      Divider(color: Theme.of(context).colorScheme.outlineVariant, height: 1),
                       row(Icons.chat_bubble_outline_rounded, '聊天', () {
                         Navigator.pop(sheetContext);
                         _connectSaved(device, openPanel: 'chat');
                       }),
-                      const Divider(color: Colors.white12, height: 1),
+                      Divider(color: Theme.of(context).colorScheme.outlineVariant, height: 1),
                       row(Icons.play_circle_outline_rounded, '观看模式', () {
                         Navigator.pop(sheetContext);
                         _remoteIdController.text = device.id;
                         _remotePasswordController.text = device.password;
                         _connect(viewOnly: true);
                       }),
-                      const Divider(color: Colors.white12, height: 1),
+                      Divider(color: Theme.of(context).colorScheme.outlineVariant, height: 1),
                       row(Icons.keyboard_rounded, '键盘', () {
                         Navigator.pop(sheetContext);
                         _connectSaved(device, openPanel: 'keyboard');
                       }),
-                      const Divider(color: Colors.white12, height: 1),
+                      Divider(color: Theme.of(context).colorScheme.outlineVariant, height: 1),
                       row(Icons.edit_outlined, '改名', () {
                         Navigator.pop(sheetContext);
                         _renameDevice(device);
@@ -1152,138 +881,123 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     final identity = _identity;
+    final tokens = UiTokens.of(context);
     final wide = _isWide(context);
-    final cardGap = wide ? 28.0 : 20.0;
-    return Scaffold(
-      body: _GlassBackground(
-        child: SafeArea(
-          child: identity == null
-              ? const Center(
-                  child: CircularProgressIndicator(color: _teal),
-                )
-              : Center(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: wide ? 860 : 580),
-                    child: ListView(
-                      padding: EdgeInsets.fromLTRB(
-                        wide ? 40 : 20,
-                        wide ? 36 : 24,
-                        wide ? 40 : 20,
-                        wide ? 44 : 32,
-                      ),
-                      children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 54,
-                              height: 54,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(18),
-                                gradient: const LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                  colors: [_teal, _blue],
-                                ),
-                                border: Border.all(
-                                  color: Colors.white.withValues(alpha: 0.45),
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: _teal.withValues(alpha: 0.35),
-                                    blurRadius: 24,
-                                    offset: const Offset(0, 10),
-                                  ),
-                                ],
-                              ),
-                              child: const Icon(
-                                Icons.monitor_rounded,
-                                color: Colors.white,
-                                size: 30,
-                              ),
+    final cardGap = wide ? 24.0 : 16.0;
+    const titles = ['设备', '协助', '文件', '我的'];
+    return AdaptiveScaffold(
+      index: _homeTab,
+      onChanged: (i) => setState(() => _homeTab = i),
+      items: const [
+        AdaptiveNavItem(
+          label: '设备',
+          icon: Icons.devices_outlined,
+          selectedIcon: Icons.devices_rounded,
+          cupertinoIcon: CupertinoIcons.device_desktop,
+        ),
+        AdaptiveNavItem(
+          label: '协助',
+          icon: Icons.link_outlined,
+          selectedIcon: Icons.link_rounded,
+          cupertinoIcon: CupertinoIcons.link,
+        ),
+        AdaptiveNavItem(
+          label: '文件',
+          icon: Icons.folder_outlined,
+          selectedIcon: Icons.folder_rounded,
+          cupertinoIcon: CupertinoIcons.folder,
+        ),
+        AdaptiveNavItem(
+          label: '我的',
+          icon: Icons.person_outline_rounded,
+          selectedIcon: Icons.person_rounded,
+          cupertinoIcon: CupertinoIcons.person,
+        ),
+      ],
+      body: SafeArea(
+        child: identity == null
+            ? const Center(child: CircularProgressIndicator())
+            : Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: wide ? 860 : 580),
+                  child: ListView(
+                    padding: EdgeInsets.fromLTRB(
+                      tokens.pagePadding,
+                      16,
+                      tokens.pagePadding,
+                      32,
+                    ),
+                    children: [
+                      // 顶部账号行（无账号后端，如实显示本机身份，不假装已登录）。
+                      Row(
+                        children: [
+                          CircleAvatar(
+                            radius: 22,
+                            backgroundColor:
+                                tokens.colorScheme.primaryContainer,
+                            child: Icon(
+                              tokens.isApple
+                                  ? CupertinoIcons.person_fill
+                                  : Icons.person_rounded,
+                              color: tokens.colorScheme.onPrimaryContainer,
                             ),
-                            const SizedBox(width: 16),
-                            Column(
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  'mydesk',
-                                  style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: wide ? 38 : 30,
-                                    fontWeight: FontWeight.bold,
-                                    letterSpacing: 0.5,
+                                  '本机 ${identity.formattedId}',
+                                  style: tokens.body.copyWith(
+                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 Text(
-                                  'P2P 远程观看与操作 · v$kAppVersion',
-                                  style: TextStyle(
-                                    color: Colors.white.withValues(alpha: 0.65),
-                                    fontSize: wide ? 17 : 14,
-                                  ),
+                                  'mydesk v$kAppVersion · 账号同步未开通',
+                                  style: tokens.secondary,
                                 ),
                               ],
                             ),
-                          ],
-                        ),
-                        const SizedBox(height: 20),
-                        // 分栏：设备 / 连接 / 设置，各看各的，不再一页长列表。
-                        Container(
-                          padding: const EdgeInsets.all(4),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withValues(alpha: 0.10),
-                            borderRadius: BorderRadius.circular(16),
-                            border: Border.all(
-                              color: Colors.white.withValues(alpha: 0.22),
+                          ),
+                          Container(
+                            width: 10,
+                            height: 10,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: _session == null
+                                  ? tokens.secondaryLabel
+                                  : switch (_session!.signalingState) {
+                                      SignalingConnectionState.connected =>
+                                        tokens.success,
+                                      SignalingConnectionState.reconnecting =>
+                                        tokens.warning,
+                                      SignalingConnectionState.disconnected =>
+                                        tokens.danger,
+                                    },
                             ),
                           ),
-                          child: Row(
-                            children: [
-                              for (final (index, label, icon) in const [
-                                (0, '设备', Icons.devices_rounded),
-                                (1, '连接', Icons.link_rounded),
-                                (2, '设置', Icons.tune_rounded),
-                              ])
-                                Expanded(
-                                  child: InkWell(
-                                    onTap: () =>
-                                        setState(() => _homeTab = index),
-                                    borderRadius: BorderRadius.circular(12),
-                                    child: Container(
-                                      height: _kMinTouch,
-                                      alignment: Alignment.center,
-                                      decoration: BoxDecoration(
-                                        color: _homeTab == index
-                                            ? _teal.withValues(alpha: 0.35)
-                                            : Colors.transparent,
-                                        borderRadius:
-                                            BorderRadius.circular(12),
-                                      ),
-                                      child: Row(
-                                        mainAxisAlignment:
-                                            MainAxisAlignment.center,
-                                        children: [
-                                          Icon(icon,
-                                              size: 20, color: Colors.white),
-                                          const SizedBox(width: 6),
-                                          Text(
-                                            label,
-                                            style: TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 16,
-                                              fontWeight: _homeTab == index
-                                                  ? FontWeight.bold
-                                                  : FontWeight.w500,
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
+                          const SizedBox(width: 6),
+                          Text(
+                            _session == null
+                                ? '启动中'
+                                : _session!.signalingStatusText,
+                            style: tokens.secondary,
                           ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Text(titles[_homeTab], style: tokens.largeTitle),
+                      if (_homeTab == 0) ...[
+                        const SizedBox(height: 12),
+                        _GlassField(
+                          controller: _deviceSearchController,
+                          label: '搜索设备',
+                          icon: Icons.search_rounded,
+                          onSubmitted: (_) => setState(() {}),
                         ),
-                        const SizedBox(height: 20),
+                      ],
+                      const SizedBox(height: 20),
                         if (_homeTab == 0)
                         _GlassCard(
                           child: Column(
@@ -1291,7 +1005,7 @@ class _HomePageState extends State<HomePage> {
                               Text(
                                 '本机设备号',
                                 style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.70),
+                                  color: Theme.of(context).colorScheme.onSurfaceVariant,
                                   letterSpacing: 2,
                                 ),
                               ),
@@ -1300,16 +1014,10 @@ class _HomePageState extends State<HomePage> {
                                 identity.formattedId,
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
-                                  color: Colors.white,
+                                  color: Theme.of(context).colorScheme.onSurface,
                                   fontSize: wide ? 58 : 46,
                                   fontWeight: FontWeight.bold,
                                   letterSpacing: 2,
-                                  shadows: const [
-                                    Shadow(
-                                      color: Color(0x662DD4BF),
-                                      blurRadius: 24,
-                                    ),
-                                  ],
                                 ),
                               ),
                               const SizedBox(height: 18),
@@ -1347,7 +1055,7 @@ class _HomePageState extends State<HomePage> {
                                 style: TextStyle(
                                   color: identity.hasPassword
                                       ? _teal.withValues(alpha: 0.95)
-                                      : Colors.white.withValues(alpha: 0.60),
+                                      : Theme.of(context).colorScheme.onSurfaceVariant,
                                 ),
                               ),
                             ],
@@ -1359,26 +1067,19 @@ class _HomePageState extends State<HomePage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Row(
+                              Row(
                                 children: [
-                                  Icon(Icons.devices_rounded, color: _teal),
+                                  Icon(Icons.devices_rounded, color: Theme.of(context).colorScheme.primary),
                                   SizedBox(width: 10),
                                   Text(
                                     '我的设备',
                                     style: TextStyle(
-                                      color: Colors.white,
+                                      color: Theme.of(context).colorScheme.onSurface,
                                       fontSize: 19,
                                       fontWeight: FontWeight.bold,
                                     ),
                                   ),
                                 ],
-                              ),
-                              const SizedBox(height: 14),
-                              _GlassField(
-                                controller: _deviceSearchController,
-                                label: '搜索设备',
-                                icon: Icons.search_rounded,
-                                onSubmitted: (_) => setState(() {}),
                               ),
                               const SizedBox(height: 8),
                               Align(
@@ -1427,7 +1128,7 @@ class _HomePageState extends State<HomePage> {
                                     '连接过的设备会出现在这里，下次一键连接。',
                                     style: TextStyle(
                                       color:
-                                          Colors.white.withValues(alpha: 0.6),
+                                          Theme.of(context).colorScheme.onSurfaceVariant,
                                     ),
                                   ),
                                 )
@@ -1443,7 +1144,7 @@ class _HomePageState extends State<HomePage> {
                                             .replaceAll(' ', ''),
                                       ),
                                 )) ...[
-                                  const Divider(color: Colors.white24),
+                                  Divider(color: Theme.of(context).colorScheme.outlineVariant),
                                   _DeviceRow(
                                     name: device.displayName,
                                     subtitle: device.formattedId,
@@ -1471,14 +1172,14 @@ class _HomePageState extends State<HomePage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Row(
+                              Row(
                                 children: [
-                                  Icon(Icons.link_rounded, color: _teal),
+                                  Icon(Icons.link_rounded, color: Theme.of(context).colorScheme.primary),
                                   SizedBox(width: 10),
                                   Text(
-                                    '连接其他设备',
+                                    '远程协助',
                                     style: TextStyle(
-                                      color: Colors.white,
+                                      color: Theme.of(context).colorScheme.onSurface,
                                       fontSize: 19,
                                       fontWeight: FontWeight.bold,
                                     ),
@@ -1520,20 +1221,63 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
+                        if (_homeTab == 2) ...[
+                          if (_savedDevices.isEmpty)
+                            AdaptiveEmptyState(
+                              icon: Icons.folder_outlined,
+                              title: '暂无可传文件的设备',
+                              message: '文件传输需要先连接一台设备。'
+                                  '连接过的设备会出现在这里，点选即可连接并打开文件面板。',
+                              actionLabel: '去远程协助连接',
+                              onAction: () => setState(() => _homeTab = 1),
+                            )
+                          else
+                            _GlassCard(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text('选择设备传文件',
+                                      style: tokens.sectionTitle),
+                                  const SizedBox(height: 6),
+                                  Text(
+                                    '点「连接」将连上该设备并打开文件面板；'
+                                    '未连接时不能浏览对方文件。',
+                                    style: tokens.secondary,
+                                  ),
+                                  for (final device in _savedDevices) ...[
+                                    const Divider(),
+                                    _DeviceRow(
+                                      name: device.displayName,
+                                      subtitle: device.formattedId,
+                                      dotColor: _presence[device.id] == true
+                                          ? tokens.success
+                                          : tokens.secondaryLabel,
+                                      statusText: _presence[device.id] == true
+                                          ? '在线'
+                                          : '状态未知，点刷新检测',
+                                      onConnect: () => _connectSaved(device,
+                                          openPanel: 'file'),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          SizedBox(height: cardGap),
+                        ],
                         SizedBox(height: cardGap),
-                        if (_homeTab == 2)
+                        if (_homeTab == 3)
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Row(
+                              Row(
                                 children: [
-                                  Icon(Icons.tune_rounded, color: _teal),
+                                  Icon(Icons.tune_rounded, color: Theme.of(context).colorScheme.primary),
                                   SizedBox(width: 10),
                                   Text(
                                     '设置',
                                     style: TextStyle(
-                                      color: Colors.white,
+                                      color: Theme.of(context).colorScheme.onSurface,
                                       fontSize: 19,
                                       fontWeight: FontWeight.bold,
                                     ),
@@ -1544,7 +1288,7 @@ class _HomePageState extends State<HomePage> {
                               Text(
                                 '画质（本机被连接共享时生效，切换即时保存）',
                                 style: TextStyle(
-                                  color: Colors.white.withValues(alpha: 0.75),
+                                  color: Theme.of(context).colorScheme.onSurfaceVariant,
                                 ),
                               ),
                               const SizedBox(height: 10),
@@ -1569,15 +1313,16 @@ class _HomePageState extends State<HomePage> {
                                       ),
                                       selected: _qualityPreset == preset,
                                       onSelected: (_) => _selectQuality(preset),
-                                      selectedColor:
-                                          _teal.withValues(alpha: 0.35),
+                                      selectedColor: Theme.of(context)
+                                          .colorScheme
+                                          .secondaryContainer,
                                       backgroundColor:
-                                          Colors.white.withValues(alpha: 0.08),
+                                          Theme.of(context).colorScheme.outlineVariant,
                                       labelStyle: const TextStyle(
-                                        color: Colors.white,
+                                        color: Theme.of(context).colorScheme.onSurface,
                                       ),
                                       side: BorderSide(
-                                        color: Colors.white
+                                        color: Theme.of(context).colorScheme.onSurface
                                             .withValues(alpha: 0.25),
                                       ),
                                       showCheckmark: false,
@@ -1591,7 +1336,7 @@ class _HomePageState extends State<HomePage> {
                                     child: Text(
                                       '同步剪贴板（即时生效，连接校验通过后同步）',
                                       style: TextStyle(
-                                        color: Colors.white
+                                        color: Theme.of(context).colorScheme.onSurface
                                             .withValues(alpha: 0.85),
                                       ),
                                     ),
@@ -1599,22 +1344,21 @@ class _HomePageState extends State<HomePage> {
                                   if (_session != null)
                                     AnimatedBuilder(
                                       animation: _session!,
-                                      builder: (_, __) => Switch(
+                                      builder: (_, __) => AdaptiveSwitch(
                                         value: _session!.clipboardEnabled,
-                                        activeThumbColor: _teal,
                                         onChanged: (value) => _session!
                                             .setClipboardEnabled(value),
                                       ),
                                     )
                                   else
-                                    const Switch(
+                                    const AdaptiveSwitch(
                                       value: true,
                                       onChanged: null,
                                     ),
                                 ],
                               ),
                               if (_settings != null) ...[
-                                const Divider(color: Colors.white24),
+                                Divider(color: Theme.of(context).colorScheme.outlineVariant),
                                 _SettingSwitch(
                                   label: '无人值守（下次连入生效：密码对了直接连入，不再弹窗）',
                                   value: _settings!.unattended,
@@ -1628,11 +1372,11 @@ class _HomePageState extends State<HomePage> {
                                   builder: (context, snapshot) {
                                     final trusted = snapshot.data ?? const <String>[];
                                     if (trusted.isEmpty) {
-                                      return const Padding(
+                                      return Padding(
                                         padding: EdgeInsets.symmetric(vertical: 8),
                                         child: Text(
                                           '信任设备：暂无（连上一次后自动记住，以后免同意）',
-                                          style: TextStyle(color: Colors.white60),
+                                          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
                                         ),
                                       );
                                     }
@@ -1640,13 +1384,13 @@ class _HomePageState extends State<HomePage> {
                                       crossAxisAlignment:
                                           CrossAxisAlignment.stretch,
                                       children: [
-                                        const Padding(
+                                        Padding(
                                           padding:
                                               EdgeInsets.symmetric(vertical: 8),
                                           child: Text(
                                             '信任设备（免同意，仍校验密码）',
                                             style:
-                                                TextStyle(color: Colors.white),
+                                                TextStyle(color: Theme.of(context).colorScheme.onSurface),
                                           ),
                                         ),
                                         for (final id in trusted)
@@ -1656,7 +1400,7 @@ class _HomePageState extends State<HomePage> {
                                                 child: Text(
                                                   id,
                                                   style: const TextStyle(
-                                                    color: Colors.white70,
+                                                    color: Theme.of(context).colorScheme.onSurfaceVariant,
                                                   ),
                                                 ),
                                               ),
@@ -1768,7 +1512,7 @@ class _HomePageState extends State<HomePage> {
                                     '提示：Windows 锁屏/UAC 界面下普通注入会被系统拦截，锁屏后暂时不可控。',
                                     style: TextStyle(
                                       color:
-                                          Colors.white.withValues(alpha: 0.6),
+                                          Theme.of(context).colorScheme.onSurfaceVariant,
                                       fontSize: 13,
                                     ),
                                   ),
@@ -1777,30 +1521,36 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
-                        if (_homeTab == 2) const SizedBox(height: 14),
-                        if (_homeTab == 2)
+                        if (_homeTab == 3) const SizedBox(height: 14),
+                        if (_homeTab == 3)
                         _GlassCard(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               const Text('日志自动上报',
                                   style: TextStyle(
-                                      color: Colors.white,
+                                      color: Theme.of(context).colorScheme.onSurface,
                                       fontSize: 19,
                                       fontWeight: FontWeight.bold)),
-                              SwitchListTile(
-                                contentPadding: EdgeInsets.zero,
-                                title: const Text('失败自动上报到私有仓 issue',
-                                    style: TextStyle(color: Colors.white)),
-                                value: _diaryEnabled,
-                                activeThumbColor: _teal,
-                                onChanged: (v) async {
-                                  setState(() => _diaryEnabled = v);
-                                  await DiaryLog.instance.saveSettings(
-                                      enabled: v,
-                                      repo: _diaryRepoController.text,
-                                      token: _diaryTokenController.text);
-                                },
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '失败自动上报到私有仓 issue',
+                                      style: tokens.body,
+                                    ),
+                                  ),
+                                  AdaptiveSwitch(
+                                    value: _diaryEnabled,
+                                    onChanged: (v) async {
+                                      setState(() => _diaryEnabled = v);
+                                      await DiaryLog.instance.saveSettings(
+                                          enabled: v,
+                                          repo: _diaryRepoController.text,
+                                          token: _diaryTokenController.text);
+                                    },
+                                  ),
+                                ],
                               ),
                               _GlassField(
                                   controller: _diaryRepoController,
@@ -1833,7 +1583,7 @@ class _HomePageState extends State<HomePage> {
                                     padding: const EdgeInsets.only(top: 10),
                                     child: Text(_diaryStatus,
                                         style: const TextStyle(
-                                            color: Colors.white70))),
+                                            color: Theme.of(context).colorScheme.onSurfaceVariant))),
                             ],
                           ),
                         ),
@@ -1893,7 +1643,7 @@ class _HomePageState extends State<HomePage> {
                                           '请打开 SideStore 刷新 mydesk 源后更新'
                                       : '有新版本 v${_updateInfo!.latestVersion}，'
                                           '请到 GitHub 发布页下载：${_updateInfo!.releaseUrl}'),
-                              style: const TextStyle(color: Colors.white),
+                              style: TextStyle(color: Theme.of(context).colorScheme.onSurface),
                             ),
                           ),
                         ],
@@ -1907,14 +1657,14 @@ class _HomePageState extends State<HomePage> {
                                   children: [
                                     const Icon(
                                       Icons.history_rounded,
-                                      color: _teal,
+                                      color: Theme.of(context).colorScheme.primary,
                                     ),
                                     const SizedBox(width: 10),
                                     const Expanded(
                                       child: Text(
                                         '连接历史',
                                         style: TextStyle(
-                                          color: Colors.white,
+                                          color: Theme.of(context).colorScheme.onSurface,
                                           fontSize: 19,
                                           fontWeight: FontWeight.bold,
                                         ),
@@ -1944,7 +1694,7 @@ class _HomePageState extends State<HomePage> {
                                       '${entry.role == 'host' ? '对方连入' : '本机连出'} '
                                       '${entry.remoteId} · ${entry.result}',
                                       style: TextStyle(
-                                        color: Colors.white
+                                        color: Theme.of(context).colorScheme.onSurface
                                             .withValues(alpha: 0.75),
                                         fontSize: 13,
                                       ),
@@ -1954,8 +1704,8 @@ class _HomePageState extends State<HomePage> {
                             ),
                           ),
                         ],
-                        if (_homeTab == 2) const SizedBox(height: 18),
-                        if (_homeTab == 2)
+                        if (_homeTab == 3) const SizedBox(height: 18),
+                        if (_homeTab == 3)
                         _GlassCard(
                           radius: 22,
                           padding: const EdgeInsets.all(18),
@@ -1974,7 +1724,7 @@ class _HomePageState extends State<HomePage> {
                                       ? 'iOS 说明：可以观看和控制其他设备；受系统限制，iOS 不能被远程控制。本机屏幕广播的画面转发还在联调中，暂不可用。'
                                       : '说明：P2P 直连优先，画面不经服务器。信令默认走 Tailscale 地址，换 WiFi、换地方、局域网 IP 变化都不受影响（Tailscale 虚拟地址不变）；打洞失败时可在设置里填 TURN 中继。',
                                   style: TextStyle(
-                                    color: Colors.white.withValues(alpha: 0.68),
+                                    color: Theme.of(context).colorScheme.onSurfaceVariant,
                                     height: 1.45,
                                   ),
                                 ),
@@ -1982,11 +1732,46 @@ class _HomePageState extends State<HomePage> {
                             ],
                           ),
                         ),
+                        if (_homeTab == 3) ...[
+                          const SizedBox(height: 16),
+                          _GlassCard(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text('更多功能', style: tokens.sectionTitle),
+                                const SizedBox(height: 8),
+                                const AdaptiveUnavailableRow(
+                                  icon: Icons.terminal_rounded,
+                                  label: '远程终端',
+                                ),
+                                const Divider(),
+                                const AdaptiveUnavailableRow(
+                                  icon: Icons.swap_horiz_rounded,
+                                  label: '端口映射',
+                                ),
+                                const Divider(),
+                                const AdaptiveUnavailableRow(
+                                  icon: Icons.visibility_off_outlined,
+                                  label: '隐私屏',
+                                ),
+                                const Divider(),
+                                const AdaptiveUnavailableRow(
+                                  icon: Icons.cloud_outlined,
+                                  label: '账号同步',
+                                ),
+                                const Divider(),
+                                const AdaptiveUnavailableRow(
+                                  icon: Icons.refresh_rounded,
+                                  label: '验证码定时刷新（现为固定连接密码）',
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),
                 ),
-        ),
       ),
     );
   }
@@ -2014,18 +1799,14 @@ class _SettingSwitch extends StatelessWidget {
             child: Text(
               label,
               style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.85),
+                color: Theme.of(context).colorScheme.onSurface,
                 fontSize: 16,
                 height: 1.3,
               ),
             ),
           ),
           const SizedBox(width: 12),
-          Switch(
-            value: value,
-            activeThumbColor: _teal,
-            onChanged: onChanged,
-          ),
+          AdaptiveSwitch(value: value, onChanged: onChanged),
         ],
       ),
     );
@@ -2068,11 +1849,11 @@ class _DeviceRow extends StatelessWidget {
                 height: 46,
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(14),
-                  color: Colors.white.withValues(alpha: 0.10),
+                  color: Theme.of(context).colorScheme.outlineVariant,
                   border:
-                      Border.all(color: Colors.white.withValues(alpha: 0.22)),
+                      Border.all(color: Theme.of(context).colorScheme.outlineVariant),
                 ),
-                child: const Icon(Icons.monitor_rounded, color: Colors.white),
+                child: Icon(Icons.monitor_rounded, color: Theme.of(context).colorScheme.onSurface),
               ),
               const SizedBox(width: 14),
               Expanded(
@@ -2082,7 +1863,7 @@ class _DeviceRow extends StatelessWidget {
                     Text(
                       name,
                       style: const TextStyle(
-                        color: Colors.white,
+                        color: Theme.of(context).colorScheme.onSurface,
                         fontSize: 17,
                         fontWeight: FontWeight.w600,
                         height: 1.25,
@@ -2104,7 +1885,7 @@ class _DeviceRow extends StatelessWidget {
                           child: Text(
                             '$subtitle · $statusText',
                             style: TextStyle(
-                              color: Colors.white.withValues(alpha: 0.62),
+                              color: Theme.of(context).colorScheme.onSurfaceVariant,
                               fontSize: 14,
                               height: 1.3,
                             ),
@@ -2139,7 +1920,7 @@ class _DeviceRow extends StatelessWidget {
                       minHeight: _kMinTouch,
                     ),
                     icon: const Icon(Icons.edit_outlined),
-                    color: Colors.white70,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
                     onPressed: onRename,
                   ),
                 ],
@@ -2151,7 +1932,7 @@ class _DeviceRow extends StatelessWidget {
                       minHeight: _kMinTouch,
                     ),
                     icon: const Icon(Icons.delete_outline_rounded),
-                    color: Colors.white70,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
                     onPressed: onRemove,
                   ),
               ],
@@ -2640,7 +2421,10 @@ class _RemotePageState extends State<RemotePage> {
     final size = MediaQuery.sizeOf(context);
     final landscape = size.width > size.height;
     final showBar = _keyboardPanelOrBar(context);
-    return Scaffold(
+    // 远控画面区恒深色（视频周边），面板组件随深色令牌，不跟随系统浅色。
+    return Theme(
+      data: buildUiTheme(detectUiPlatform(), Brightness.dark),
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: Column(
@@ -2663,6 +2447,7 @@ class _RemotePageState extends State<RemotePage> {
             ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -2844,9 +2629,9 @@ class _RemotePageState extends State<RemotePage> {
   void _showOperationSheet() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF1C2422),
+      backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (sheetContext) {
         return StatefulBuilder(
@@ -3161,9 +2946,9 @@ class _RemotePageState extends State<RemotePage> {
   void _showMoreTools() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF1C2422),
+      backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (sheetContext) {
         return SafeArea(
@@ -3244,9 +3029,9 @@ class _RemotePageState extends State<RemotePage> {
   void _showShortcutSheet() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: const Color(0xFF1C2422),
+      backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
       builder: (sheetContext) {
         Widget item(String label, VoidCallback fn) {

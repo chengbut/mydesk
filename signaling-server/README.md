@@ -56,3 +56,11 @@ MYDESK_TLS_KEY=/path/to/key.pem
 ## 冒烟测试
 
 见 [SMOKE.md](SMOKE.md)（真实运行记录）。
+
+## 云端部署（Altare）
+
+公网部署必须开云端开关（路径前缀、强制认领、关 relay 画面帧、
+认领持久化、信任代理 IP），设计与隔离红线见
+[docs/cloud-signaling.md](../docs/cloud-signaling.md)；冒烟测试
+`python3 test_cloud_smoke.py`（13 项）。Node 版未同步云端开关，
+云端只用 Python 版。

@@ -60,13 +60,38 @@ FAIL_WINDOW_S = 60
 BAN_THRESHOLD = int(os.environ.get("MYDESK_BAN_THRESHOLD", "5"))
 BAN_S = int(os.environ.get("MYDESK_BAN_MS", "60000")) / 1000.0
 STARTED_AT = time.time()
-LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "signaling.log")
+# Cloud (Altare) hardening, all env-tunable; defaults keep LAN behaviour:
+# - MYDESK_WS_PATH=/mydesk-signaling/ws restricts WS upgrade to that path
+#   (health then defaults to <prefix>/health unless MYDESK_HEALTH_PATH set)
+# - MYDESK_REQUIRE_CLAIM=1 rejects legacy no-authClaim registers (public net)
+# - MYDESK_ALLOW_RELAY_FRAMES=0 rejects relay_frame picture frames so the
+#   cloud server only introduces peers and never carries screen data
+# - MYDESK_CLAIMS_PATH persists TOFU claims (JSON, 0600) across restarts
+# - MYDESK_TRUST_PROXY=1 takes client IP from X-Forwarded-For (Altare proxy)
+# - MYDESK_MAX_CONNECTIONS caps concurrent connections (thread per conn)
+# - MYDESK_LOG_PATH="" disables the log file (stdout only)
+WS_PATH = os.environ.get("MYDESK_WS_PATH", "").rstrip("/")
+HEALTH_PATH = os.environ.get("MYDESK_HEALTH_PATH", "") or (
+    (WS_PATH.rsplit("/", 1)[0] + "/health") if WS_PATH else "/health"
+)
+REQUIRE_CLAIM = os.environ.get("MYDESK_REQUIRE_CLAIM", "0") == "1"
+ALLOW_RELAY_FRAMES = os.environ.get("MYDESK_ALLOW_RELAY_FRAMES", "1") == "1"
+CLAIMS_PATH = os.environ.get("MYDESK_CLAIMS_PATH", "")
+TRUST_PROXY = os.environ.get("MYDESK_TRUST_PROXY", "0") == "1"
+MAX_CONNECTIONS = int(os.environ.get("MYDESK_MAX_CONNECTIONS", "256"))
+BIND = os.environ.get("MYDESK_BIND", "0.0.0.0")
+LOG_PATH = os.environ.get(
+    "MYDESK_LOG_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "signaling.log"),
+)
 _log_lock = threading.Lock()
 
 
 def log(msg):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}"
     print(line, flush=True)
+    if not LOG_PATH:
+        return
     try:
         with _log_lock:
             with open(LOG_PATH, "a", encoding="utf-8") as f:
@@ -79,6 +104,37 @@ claims = {}  # deviceId -> authClaim (TOFU)
 state_lock = threading.Lock()
 failures = {}  # ip -> {"count": int, "window_start": float, "banned_until": float}
 stats = {"auth_failed": 0, "from_mismatch": 0, "rate_limited": 0}
+_conn_count = 0
+
+
+def load_claims():
+    if not CLAIMS_PATH:
+        return
+    try:
+        with open(CLAIMS_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            claims.update({str(k): str(v) for k, v in data.items()})
+        log(f"loaded {len(claims)} persisted claims")
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log(f"claims load failed: {e}")
+
+
+def save_claims():
+    if not CLAIMS_PATH:
+        return
+    try:
+        tmp = CLAIMS_PATH + ".tmp"
+        with state_lock:
+            snapshot = dict(claims)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(snapshot, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CLAIMS_PATH)
+    except Exception as e:
+        log(f"claims save failed: {e}")
 
 
 def sha256hex(s):
@@ -93,6 +149,9 @@ def health_json():
         st = dict(stats)
     return {
         "ok": True,
+        "service": "mydesk-signaling",
+        "requireClaim": REQUIRE_CLAIM,
+        "relayFrames": ALLOW_RELAY_FRAMES,
         "peers": n,
         "uptime": int(now - STARTED_AT),
         "protocolVersion": PROTOCOL_VERSION,
@@ -196,12 +255,14 @@ def recv_exact(conn, n, buf):
     return buf[:n], buf[n:]
 
 
-def handshake(conn):
-    """Returns leftover buffer after the HTTP head.
+def handshake(conn, preloaded=b"", client_ip=None):
+    """Returns (leftover buffer, effective client IP) after the HTTP head.
 
-    Handles plain HTTP GET /health on the same port (sends the response
-    and raises ConnectionError('health_served'))."""
-    data = b""
+    Handles plain HTTP GET on HEALTH_PATH on the same port (sends the
+    response and raises ConnectionError('health_served')). When WS_PATH
+    is set, upgrades to any other path get 404. With TRUST_PROXY the
+    effective IP comes from X-Forwarded-For (first hop)."""
+    data = preloaded
     while b"\r\n\r\n" not in data:
         chunk = conn.recv(4096)
         if not chunk:
@@ -213,14 +274,20 @@ def handshake(conn):
     lines = head.decode("iso-8859-1").split("\r\n")
     request_line = lines[0] if lines else ""
     key = None
+    forwarded_for = None
     for line in lines[1:]:
         if ":" in line:
             name, value = line.split(":", 1)
-            if name.strip().lower() == "sec-websocket-key":
+            lname = name.strip().lower()
+            if lname == "sec-websocket-key":
                 key = value.strip()
+            elif lname == "x-forwarded-for":
+                forwarded_for = value.strip()
+    if TRUST_PROXY and forwarded_for:
+        client_ip = forwarded_for.split(",")[0].strip() or client_ip
     method, _, target = request_line.partition(" ")
     path = target.split("?")[0].split(" ")[0]
-    if method == "GET" and path == "/health" and not key:
+    if method == "GET" and path == HEALTH_PATH and not key:
         body = json.dumps(health_json()).encode("utf-8")
         resp = (
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -228,6 +295,13 @@ def handshake(conn):
         ).encode() + body
         conn.sendall(resp)
         raise ConnectionError("health_served")
+    if WS_PATH and path != WS_PATH:
+        body = b'{"ok":false,"error":"not_found"}'
+        conn.sendall(
+            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body
+        )
+        raise ConnectionError("path_not_found")
     if not key:
         raise ConnectionError("missing Sec-WebSocket-Key")
     accept = base64.b64encode(
@@ -240,7 +314,7 @@ def handshake(conn):
         f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
     )
     conn.sendall(resp.encode())
-    return rest
+    return rest, client_ip
 
 
 def handle_register(client, msg):
@@ -266,6 +340,9 @@ def handle_register(client, msg):
     auth_proof = msg.get("authProof")
     has_claim = isinstance(auth_claim, str) and len(auth_claim) > 0
     has_proof = isinstance(auth_proof, str) and len(auth_proof) > 0
+    if REQUIRE_CLAIM and not (has_claim and has_proof):
+        fail("auth_failed")
+        return
     claim = auth_claim.lower() if has_claim else None
     if has_claim and (len(claim) != 64 or any(c not in "0123456789abcdef" for c in claim)):
         fail("auth_failed")
@@ -303,6 +380,7 @@ def handle_register(client, msg):
                     return
             with state_lock:
                 claims[device_id] = claim
+            save_claims()
         # No authClaim: legacy client, accepted but device stays unclaimed.
 
     with state_lock:
@@ -331,6 +409,9 @@ def handle_message(client, text):
     # keeps the original 64 KiB + RATE_LIMIT anti-abuse limits.
     data = msg.get("data") if isinstance(msg.get("data"), dict) else {}
     is_relay_frame = msg.get("type") == "signal" and data.get("kind") == "relay_frame"
+    if is_relay_frame and not ALLOW_RELAY_FRAMES:
+        client.send_json({"type": "error", "code": "relay_disabled"})
+        return True
     now = time.time()
     if is_relay_frame:
         jpeg = data.get("jpeg")
@@ -378,10 +459,23 @@ def handle_message(client, text):
     return True
 
 
-def serve_client(conn, ip):
+def serve_client(conn, ip, preloaded=b""):
+    global _conn_count
+    with state_lock:
+        _conn_count += 1
+        over = _conn_count > MAX_CONNECTIONS
+    if over:
+        with state_lock:
+            _conn_count -= 1
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return
     client = Client(conn, ip)
     try:
-        buf = handshake(conn)
+        buf, ip = handshake(conn, preloaded, ip)
+        client.ip = ip
         client.send_nonce()
         frag_opcode = None
         frag_data = bytearray()
@@ -437,6 +531,8 @@ def serve_client(conn, ip):
     except Exception:
         pass
     finally:
+        with state_lock:
+            _conn_count -= 1
         client.alive = False
         if client.device_id:
             with state_lock:
@@ -448,7 +544,27 @@ def serve_client(conn, ip):
             pass
 
 
+def handle_http_upgrade(conn, ip, head):
+    """Same-process mount for the Altare lvguo-sync app: the host server
+    reads the HTTP head, and if the path is under the mydesk prefix it
+    hands the raw socket here (head included). Returns True when handled
+    (WS upgrade or health), False when the host should serve it itself.
+    Keeps mydesk state/files fully separate from lvguo data."""
+    try:
+        request_line = head.decode("iso-8859-1").split("\r\n", 1)[0]
+        target = request_line.split(" ")[1] if " " in request_line else ""
+        path = target.split("?")[0]
+    except Exception:
+        return False
+    prefix = WS_PATH.rsplit("/", 1)[0] if WS_PATH else "/mydesk-signaling"
+    if path != HEALTH_PATH and not (path == prefix or path.startswith(prefix + "/")):
+        return False
+    threading.Thread(target=serve_client, args=(conn, ip, head), daemon=True).start()
+    return True
+
+
 def main():
+    load_claims()
     tls_cert = os.environ.get("MYDESK_TLS_CERT")
     tls_key = os.environ.get("MYDESK_TLS_KEY")
     ssl_ctx = None
@@ -465,9 +581,9 @@ def main():
         )
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", PORT))
+    srv.bind((BIND, PORT))
     srv.listen(64)
-    print(f"mydesk signaling listening on {scheme}://0.0.0.0:{PORT} (health: /health, protocol v{PROTOCOL_VERSION})", flush=True)
+    print(f"mydesk signaling listening on {scheme}://{BIND}:{PORT} (ws_path={WS_PATH or '/'}, health: {HEALTH_PATH}, require_claim={REQUIRE_CLAIM}, relay_frames={ALLOW_RELAY_FRAMES}, protocol v{PROTOCOL_VERSION})", flush=True)
     while True:
         conn, addr = srv.accept()
         conn.settimeout(90)
