@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts windows-artifact
-          gh run download 52029388708 --repo chengbut/mydesk -n mydesk-ios-unsigned-ipa -D artifacts
+          gh run download 52067540482 --repo chengbut/mydesk -n mydesk-ios-unsigned-ipa -D artifacts
           IPA="$(find artifacts -name '*.ipa' -print -quit)"
           if [ -z "$IPA" ]; then
             echo "No .ipa found in downloaded artifact:" >&2
@@ -28,7 +28,7 @@ jobs:
             exit 1
           fi
           cp "$IPA" mydesk-0.2.19-ios-unsigned.ipa
-          gh run download 52029388708 --repo chengbut/mydesk -n mydesk-windows -D windows-artifact
+          gh run download 52067540482 --repo chengbut/mydesk -n mydesk-windows -D windows-artifact
           find windows-artifact -type f | head -50
           (cd windows-artifact && zip -r ../mydesk-0.2.19-windows.zip .)
           ls -lh mydesk-0.2.19-ios-unsigned.ipa mydesk-0.2.19-windows.zip
