@@ -451,6 +451,12 @@ bool InjectEvent(const EncodableMap& event) {
 // ---------------------------------------------------------------------------
 
 bool CaptureScreen(int max_width, EncodableMap* out, std::string* error) {
+  // 被控显示器息屏时 GDI BitBlt 抓到纯黑帧，帧流在发、主控全黑
+  // （老问题反复根源之一）。抓帧前要求系统保持显示器亮着；
+  // 已息屏时再广播 SC_MONITORPOWER -1 唤醒（锁屏唤不醒，
+  // Dart 侧黑帧检测会明说给主控）。
+  ::SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED |
+                            ES_SYSTEM_REQUIRED);
   HDC screen_dc = ::GetDC(nullptr);
   if (screen_dc == nullptr) {
     *error = "GetDC failed";
@@ -485,11 +491,15 @@ bool CaptureScreen(int max_width, EncodableMap* out, std::string* error) {
   HGDIOBJ old = ::SelectObject(mem_dc, bitmap);
   ::SetStretchBltMode(mem_dc, HALFTONE);
   ::SetBrushOrgEx(mem_dc, 0, 0, nullptr);
-  const BOOL blt_ok = ::StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 0,
-                                   0, src_w, src_h, SRCCOPY | CAPTUREBLT);
   std::vector<uint8_t> pixels;
-  bool ok = false;
-  if (blt_ok) {
+  auto capture_once = [&]() -> bool {
+    const BOOL blt_ok = ::StretchBlt(mem_dc, 0, 0, dst_w, dst_h, screen_dc, 0,
+                                     0, src_w, src_h, SRCCOPY | CAPTUREBLT);
+    if (!blt_ok) {
+      *error = "StretchBlt failed, GetLastError=" +
+               std::to_string(::GetLastError());
+      return false;
+    }
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     info.bmiHeader.biWidth = dst_w;
@@ -500,11 +510,26 @@ bool CaptureScreen(int max_width, EncodableMap* out, std::string* error) {
     pixels.resize(static_cast<size_t>(dst_w) * dst_h * 4);
     const int lines = ::GetDIBits(mem_dc, bitmap, 0, static_cast<UINT>(dst_h),
                                   pixels.data(), &info, DIB_RGB_COLORS);
-    ok = lines == dst_h;
-    if (!ok) *error = "GetDIBits failed";
-  } else {
-    *error = "StretchBlt failed, GetLastError=" +
-             std::to_string(::GetLastError());
+    if (lines != dst_h) *error = "GetDIBits failed";
+    return lines == dst_h;
+  };
+  bool ok = capture_once();
+  if (ok) {
+    // 抽样判黑：近乎全黑多半息屏，广播唤醒显示器后重抓一次。
+    long long sum = 0;
+    long long count = 0;
+    for (size_t i = 0; i + 2 < pixels.size(); i += 4 * 64) {
+      sum += pixels[i] + pixels[i + 1] + pixels[i + 2];
+      ++count;
+    }
+    if (count > 0 && sum / count < 6) {
+      DWORD_PTR ignored = 0;
+      ::SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER,
+                            static_cast<LPARAM>(-1), SMTO_ABORTIFHUNG, 200,
+                            &ignored);
+      ::Sleep(350);
+      ok = capture_once();
+    }
   }
   ::SelectObject(mem_dc, old);
   ::DeleteObject(bitmap);

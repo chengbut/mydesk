@@ -463,6 +463,8 @@ class PeerSession extends ChangeNotifier {
   int _relayRxBytes = 0;
   int _relayRxDropped = 0;
   int _lastRelayFrameBytes = 0;
+  int _relayBlackFrames = 0;
+  DateTime? _lastBlackNoticeAt;
 
   /// 传输模式文案与三层路径对齐：中继明确带警告语义，
   /// 直连分清局域网/Tailscale 与公网打洞，未知不冒充直连。
@@ -1923,7 +1925,20 @@ class PeerSession extends ChangeNotifier {
   // RTCVideoView（Windows 被控根本不发 WebRTC 视频轨）。
   // 改为：中继帧新鲜（6 秒内到过）就必显示中继帧，不看直连
   // 证明；中继断流后才回直连视图。
-  bool get showRelayFrame => relayFrame != null && _relayPictureLive;
+  // 粘性显示：中继帧一旦到过就一直顶画面，直到直连真活着
+  // （framesDecoded 持续增长）才让位。旧逻辑帧超过 6 秒没到
+  // 就翻回黑的 RTCVideoView（Windows 被控不发视频轨），
+  // 帧流一抖用户就见纯黑、诊断角标也跟着消失无从查起。
+  bool get showRelayFrame =>
+      relayFrame != null && (_relayPictureLive || !_directPictureLive);
+
+  /// 帧诊断常显数据（UI 角标）：入站/丢弃/最近帧字节/帧龄秒。
+  int get relayRxFrames => _relayRxFrames;
+  int get relayRxDropped => _relayRxDropped;
+  int get relayLastFrameBytes => _lastRelayFrameBytes;
+  int get relayFrameAgeSeconds => _lastRelayFrameAt == null
+      ? -1
+      : DateTime.now().difference(_lastRelayFrameAt!).inSeconds;
 
   bool get _relayPictureLive {
     final last = _lastRelayFrameAt;
@@ -2309,6 +2324,32 @@ class PeerSession extends ChangeNotifier {
         DiaryLog.instance.add('中继出站帧=$_relayTxFrames '
             '字节=$_relayTxBytes seq=$_relayTxSeq '
             '单帧=${jpeg.length}字节 耗时=${sw.elapsedMilliseconds}ms');
+      }
+      // 黑帧定性：帧在发但内容近乎全黑（平均RGB<6）多半是被控
+      // 显示器息屏/锁屏，GDI 抓到的就是黑。连续 3 帧黑就明说
+      // 给主控，不让用户对着黑屏猜；原生层每帧已尝试唤醒显示器。
+      final meanRgb = result['meanRgb'] as int? ?? -1;
+      if (meanRgb >= 0 && meanRgb < 6) {
+        _relayBlackFrames++;
+        if (_relayBlackFrames >= 3 &&
+            (_lastBlackNoticeAt == null ||
+                DateTime.now().difference(_lastBlackNoticeAt!).inSeconds >=
+                    30)) {
+          _lastBlackNoticeAt = DateTime.now();
+          DiaryLog.instance.add('中继帧内容全黑 平均RGB=$meanRgb '
+              '连续=$_relayBlackFrames 疑似息屏/锁屏');
+          signaling.send(_remoteId, {
+            'kind': 'relay_control',
+            'v': 1,
+            'message': {
+              'type': 'host_notice',
+              'message': '被控电脑画面全黑，可能是显示器息屏或已锁屏，'
+                  '请点一下被控电脑鼠标/键盘唤醒',
+            },
+          });
+        }
+      } else if (meanRgb >= 6) {
+        _relayBlackFrames = 0;
       }
     } on TimeoutException catch (e) {
       _logCaptureFailure('抓帧超时 $e');

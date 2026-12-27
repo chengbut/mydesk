@@ -2022,6 +2022,9 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
         _loggedFirst = true;
         DiaryLog.instance.add('中继帧首帧解码上屏 '
             '${frame.image.width}x${frame.image.height} ${bytes.length}字节');
+      }
+      // 周期抽样亮度：只测首帧会漏掉中途息屏变黑。
+      if (_decodedCount == 1 || _decodedCount % 20 == 0) {
         unawaited(_sampleMeanRgb(frame.image));
       }
     } catch (e) {
@@ -2095,6 +2098,22 @@ class _RelayFrameViewState extends State<_RelayFrameView> {
         Positioned.fill(
           child: CustomPaint(painter: _RelayFramePainter(image)),
         ),
+        if (_firstMeanRgb != null && _firstMeanRgb! < 6)
+          const Positioned.fill(
+            child: IgnorePointer(
+              child: Center(
+                child: Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Text(
+                    '帧已到达但内容全黑\n被控电脑可能息屏或已锁屏，'
+                    '点一下它的鼠标/键盘唤醒',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white70, fontSize: 15),
+                  ),
+                ),
+              ),
+            ),
+          ),
         Positioned(
           left: 8,
           bottom: 8,
@@ -2631,7 +2650,7 @@ class _RemotePageState extends State<RemotePage> {
   void _showOperationSheet() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: Theme.of(context).colorScheme.surface,
+      backgroundColor: const Color(0xFF1C1C1E), // 远控面板恒深底，配白字
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
@@ -2948,7 +2967,7 @@ class _RemotePageState extends State<RemotePage> {
   void _showMoreTools() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: Theme.of(context).colorScheme.surface,
+      backgroundColor: const Color(0xFF1C1C1E), // 远控面板恒深底，配白字
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
@@ -3031,7 +3050,7 @@ class _RemotePageState extends State<RemotePage> {
   void _showShortcutSheet() {
     showModalBottomSheet<void>(
       context: context,
-      backgroundColor: Theme.of(context).colorScheme.surface,
+      backgroundColor: const Color(0xFF1C1C1E), // 远控面板恒深底，配白字
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
       ),
@@ -3442,6 +3461,40 @@ class _RemotePageState extends State<RemotePage> {
                         ),
                       ],
                     ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+        // 帧诊断常显（不随中继帧视图存亡）：黑屏时一眼分清
+        // 帧没到/帧被丢/帧到了但内容黑。旧角标只在
+        // _RelayFrameView 内部，视图被门控切走时角标一起消失。
+        AnimatedBuilder(
+          animation: session,
+          builder: (_, __) {
+            if (!session.relayMode && session.relayFrame == null) {
+              return const SizedBox.shrink();
+            }
+            return Positioned(
+              left: 8,
+              top: 8,
+              child: IgnorePointer(
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.black54,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    '中继诊断 入站=${session.relayRxFrames} '
+                    '丢弃=${session.relayRxDropped} '
+                    '帧=${session.relayFrameWidth}x'
+                    '${session.relayFrameHeight} '
+                    '帧龄=${session.relayFrameAgeSeconds}s '
+                    '${session.relayFps.toStringAsFixed(1)}fps',
+                    style: const TextStyle(color: Colors.white70, fontSize: 11),
                   ),
                 ),
               ),
