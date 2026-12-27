@@ -1,5 +1,7 @@
+// ignore: deprecated_member_use
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 /// 界面平台：各端严格按官方规范（docs/ui-platform-spec.md）。

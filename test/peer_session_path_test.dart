@@ -1,5 +1,4 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:mydesk/services/connection_path.dart';
 import 'package:mydesk/services/peer_session.dart';
 
 void main() {

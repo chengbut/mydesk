@@ -10,6 +10,7 @@
 /// getStats 风格的 Map 列表里挑出 selected candidate pair 来分类，
 /// 供 UI 顶栏展示「局域网直连 / 公网直连 / 中继」与日记归因。
 /// 真正的选路仍由 ICE 自己完成，这里不干预连接建立。
+library;
 
 /// 连接路径层级。
 enum ConnectionPathTier {

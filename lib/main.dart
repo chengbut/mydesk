@@ -5,6 +5,8 @@ import 'dart:ui' as ui
     show Codec, Image, ImageByteFormat, instantiateImageCodec;
 
 import 'package:file_picker/file_picker.dart';
+// cupertino.dart 在新版 Flutter 标为 deprecated，cupertino_ui 迁移单独评估，暂保留。
+// ignore: deprecated_member_use
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -641,7 +643,7 @@ class _HomePageState extends State<HomePage> {
                     minHeight: _kMinTouch,
                   ),
                   padding: EdgeInsets.zero,
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.refresh_rounded,
                     color: Theme.of(context).colorScheme.onSurface,
                     size: 20,
@@ -806,7 +808,7 @@ class _HomePageState extends State<HomePage> {
                       style: TextStyle(color: Theme.of(context).colorScheme.onSurface, fontSize: 16),
                     ),
                   ),
-                  const Icon(
+                  Icon(
                     Icons.chevron_right_rounded,
                     color: Theme.of(context).colorScheme.outline,
                   ),
@@ -823,7 +825,7 @@ class _HomePageState extends State<HomePage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
+                Text(
                   '更多工具',
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -1070,7 +1072,7 @@ class _HomePageState extends State<HomePage> {
                               Row(
                                 children: [
                                   Icon(Icons.devices_rounded, color: Theme.of(context).colorScheme.primary),
-                                  SizedBox(width: 10),
+                                  const SizedBox(width: 10),
                                   Text(
                                     '我的设备',
                                     style: TextStyle(
@@ -1175,7 +1177,7 @@ class _HomePageState extends State<HomePage> {
                               Row(
                                 children: [
                                   Icon(Icons.link_rounded, color: Theme.of(context).colorScheme.primary),
-                                  SizedBox(width: 10),
+                                  const SizedBox(width: 10),
                                   Text(
                                     '远程协助',
                                     style: TextStyle(
@@ -1273,7 +1275,7 @@ class _HomePageState extends State<HomePage> {
                               Row(
                                 children: [
                                   Icon(Icons.tune_rounded, color: Theme.of(context).colorScheme.primary),
-                                  SizedBox(width: 10),
+                                  const SizedBox(width: 10),
                                   Text(
                                     '设置',
                                     style: TextStyle(
@@ -1318,7 +1320,7 @@ class _HomePageState extends State<HomePage> {
                                           .secondaryContainer,
                                       backgroundColor:
                                           Theme.of(context).colorScheme.outlineVariant,
-                                      labelStyle: const TextStyle(
+                                      labelStyle: TextStyle(
                                         color: Theme.of(context).colorScheme.onSurface,
                                       ),
                                       side: BorderSide(
@@ -1373,7 +1375,7 @@ class _HomePageState extends State<HomePage> {
                                     final trusted = snapshot.data ?? const <String>[];
                                     if (trusted.isEmpty) {
                                       return Padding(
-                                        padding: EdgeInsets.symmetric(vertical: 8),
+                                        padding: const EdgeInsets.symmetric(vertical: 8),
                                         child: Text(
                                           '信任设备：暂无（连上一次后自动记住，以后免同意）',
                                           style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
@@ -1386,7 +1388,7 @@ class _HomePageState extends State<HomePage> {
                                       children: [
                                         Padding(
                                           padding:
-                                              EdgeInsets.symmetric(vertical: 8),
+                                              const EdgeInsets.symmetric(vertical: 8),
                                           child: Text(
                                             '信任设备（免同意，仍校验密码）',
                                             style:
@@ -1399,7 +1401,7 @@ class _HomePageState extends State<HomePage> {
                                               Expanded(
                                                 child: Text(
                                                   id,
-                                                  style: const TextStyle(
+                                                  style: TextStyle(
                                                     color: Theme.of(context).colorScheme.onSurfaceVariant,
                                                   ),
                                                 ),
@@ -1527,7 +1529,7 @@ class _HomePageState extends State<HomePage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Text('日志自动上报',
+                              Text('日志自动上报',
                                   style: TextStyle(
                                       color: Theme.of(context).colorScheme.onSurface,
                                       fontSize: 19,
@@ -1582,7 +1584,7 @@ class _HomePageState extends State<HomePage> {
                                 Padding(
                                     padding: const EdgeInsets.only(top: 10),
                                     child: Text(_diaryStatus,
-                                        style: const TextStyle(
+                                        style: TextStyle(
                                             color: Theme.of(context).colorScheme.onSurfaceVariant))),
                             ],
                           ),
@@ -1655,12 +1657,12 @@ class _HomePageState extends State<HomePage> {
                               children: [
                                 Row(
                                   children: [
-                                    const Icon(
+                                    Icon(
                                       Icons.history_rounded,
                                       color: Theme.of(context).colorScheme.primary,
                                     ),
                                     const SizedBox(width: 10),
-                                    const Expanded(
+                                    Expanded(
                                       child: Text(
                                         '连接历史',
                                         style: TextStyle(
@@ -1862,7 +1864,7 @@ class _DeviceRow extends StatelessWidget {
                   children: [
                     Text(
                       name,
-                      style: const TextStyle(
+                      style: TextStyle(
                         color: Theme.of(context).colorScheme.onSurface,
                         fontSize: 17,
                         fontWeight: FontWeight.w600,
