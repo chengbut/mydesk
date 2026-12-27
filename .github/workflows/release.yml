@@ -28,7 +28,7 @@ jobs:
             exit 1
           fi
           cp "$IPA" mydesk-0.2.19-ios-unsigned.ipa
-          gh run download 52067540482 --repo chengbut/mydesk -n mydesk-windows-zip -D windows-artifact
+          gh run download 52067540482 --repo chengbut/mydesk -n mydesk-windows -D windows-artifact
           find windows-artifact -type f | head -50
           WINZIP="$(find windows-artifact -name '*.zip' -print -quit)"
           if [ -n "$WINZIP" ]; then
