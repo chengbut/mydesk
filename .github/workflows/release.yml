@@ -28,9 +28,15 @@ jobs:
             exit 1
           fi
           cp "$IPA" mydesk-0.2.19-ios-unsigned.ipa
-          gh run download 52067540482 --repo chengbut/mydesk -n mydesk-windows -D windows-artifact
+          gh run download 52067540482 --repo chengbut/mydesk -n mydesk-windows-zip -D windows-artifact
           find windows-artifact -type f | head -50
-          (cd windows-artifact && zip -r ../mydesk-0.2.19-windows.zip .)
+          WINZIP="$(find windows-artifact -name '*.zip' -print -quit)"
+          if [ -n "$WINZIP" ]; then
+            cp "$WINZIP" mydesk-0.2.19-windows.zip
+          else
+            (cd windows-artifact && zip -r ../mydesk-0.2.19-windows.zip .)
+          fi
+          unzip -l mydesk-0.2.19-windows.zip | grep -i "\.exe" || (echo "ERROR: no .exe in Windows zip" && exit 1)
           ls -lh mydesk-0.2.19-ios-unsigned.ipa mydesk-0.2.19-windows.zip
           NOTES="这是 UU 界面预览版（mydesk v0.2.19），真机连通未验。iOS 未签名 IPA，需自行签名安装；Windows 包解压后运行其中的 exe。"
           if gh release view v0.2.19-uu1 --repo chengbut/mydesk >/dev/null 2>&1; then
